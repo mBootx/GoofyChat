@@ -301,6 +301,12 @@ impl Ctx {
             self.overlay.set(None);
             return;
         }
+        // The profile editor's category pages go back to its menu; the screen keeps its
+        // history entry.
+        if *self.screen.peek() == Screen::EditProfile && profile::close_edit_category() {
+            js::push_screen();
+            return;
+        }
         if *self.wide.peek() {
             self.back_stack.set(vec![]);
             self.show(Screen::Home);

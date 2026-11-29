@@ -134,6 +134,9 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         ("messages", "temp_file_id", "TEXT"),
         ("messages", "temp_file_name", "TEXT"),
         ("messages", "temp_file_size", "INTEGER"),
+        // Profile card font
+        ("users", "profile_font", "TEXT NOT NULL DEFAULT ''"),
+        ("users", "profile_font_media", "TEXT"),
     ];
     for (table, column, kind) in COLUMNS {
         let found = sqlx::query("SELECT 1 FROM pragma_table_info(?) WHERE name = ?")

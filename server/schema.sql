@@ -20,7 +20,11 @@ CREATE TABLE IF NOT EXISTS users (
     name_color    TEXT NOT NULL DEFAULT '',
     -- 0.6.0: custom uploaded font media id and JSON ProfileCustom.
     name_font_media TEXT,
-    profile_custom  TEXT NOT NULL DEFAULT '{}'
+    profile_custom  TEXT NOT NULL DEFAULT '{}',
+    -- Font of the whole profile card: "" or a proto::FONTS id, and an uploaded font
+    -- media id that wins over it.
+    profile_font       TEXT NOT NULL DEFAULT '',
+    profile_font_media TEXT
 );
 
 CREATE TABLE IF NOT EXISTS sessions (

@@ -178,6 +178,15 @@ async fn check_avatar(state: &AppState, user: i64, id: &str) -> Result<Option<Ve
     Ok(checked.still)
 }
 
+/// Checks an uploaded font (`POST /api/me/font`) used for the name or the profile card.
+async fn check_font(state: &AppState, user: i64, id: &str) -> Result<()> {
+    let (mime, size) = owned(state, user, id).await?.ok_or_else(|| bad("Police personnalisée introuvable."))?;
+    if !matches!(mime.as_str(), "font/ttf" | "font/otf" | "font/woff2") || size > limits::FONT_BYTES {
+        return Err(bad("Fichier de police invalide."));
+    }
+    Ok(())
+}
+
 async fn check_banner(state: &AppState, user: i64, id: &str) -> Result<()> {
     let refused = || bad("Choisissez une bannière JPEG, PNG ou WebP de 8 Mo au plus.");
     let (mime, size) = owned(state, user, id).await?.ok_or_else(refused)?;
@@ -209,8 +218,11 @@ pub async fn update_profile(
         Some(b) => Some(normalize_bio(b).ok_or_else(|| bad("Bio : 300 caractères et 8 lignes au plus."))?),
         None => None,
     };
-    if input.name_font.as_deref().is_some_and(|f| !valid_font(f)) {
+    if input.name_font.as_deref().is_some_and(|f| !valid_name_font(f)) {
         return Err(bad("Police inconnue."));
+    }
+    if input.profile_font.as_deref().is_some_and(|f| !valid_font(f)) {
+        return Err(bad("Police du profil inconnue."));
     }
     let name_color = input.name_color.map(|c| c.to_ascii_lowercase());
     if name_color.as_deref().is_some_and(|c| !valid_name_color(c)) {
@@ -259,11 +271,15 @@ pub async fn update_profile(
         return Err(Error(StatusCode::TOO_MANY_REQUESTS, "Trop de changements, patientez.".into()));
     }
 
-    let (old_still, old_banner, old_font_media): (Option<String>, Option<String>, Option<String>) =
-        sqlx::query_as("SELECT avatar_still, banner, name_font_media FROM users WHERE id = ?")
-            .bind(user.id)
-            .fetch_one(&state.db)
-            .await?;
+    let (old_still, old_banner, old_font_media, old_card_font_media): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as("SELECT avatar_still, banner, name_font_media, profile_font_media FROM users WHERE id = ?")
+        .bind(user.id)
+        .fetch_one(&state.db)
+        .await?;
     let old_avatar = user.avatar.clone();
     let (mut avatar, mut still) = (old_avatar.clone(), old_still.clone());
     if input.remove_avatar {
@@ -286,21 +302,24 @@ pub async fn update_profile(
     if input.remove_name_font_media {
         font_media = None;
     } else if let Some(id) = input.name_font_media.filter(|id| old_font_media.as_ref() != Some(id)) {
-        let (mime, size) = owned(&state, user.id, &id)
-            .await?
-            .ok_or_else(|| bad("Police personnalisée introuvable."))?;
-        if !matches!(mime.as_str(), "font/ttf" | "font/otf" | "font/woff2") || size > limits::FONT_BYTES {
-            return Err(bad("Fichier de police invalide."));
-        }
+        check_font(&state, user.id, &id).await?;
         font_media = Some(id);
+    }
+    let mut card_font_media = old_card_font_media.clone();
+    if input.remove_profile_font_media {
+        card_font_media = None;
+    } else if let Some(id) = input.profile_font_media.filter(|id| old_card_font_media.as_ref() != Some(id)) {
+        check_font(&state, user.id, &id).await?;
+        card_font_media = Some(id);
     }
 
     let mut old_custom_media: Vec<String> = Vec::new();
     let mut tx = state.db.begin().await?;
     sqlx::query(
         "UPDATE users SET display_name = ?, avatar = ?, avatar_still = ?, banner = ?, name_font_media = ?,
+           profile_font_media = ?,
            bio = COALESCE(?, bio), name_font = COALESCE(?, name_font), name_color = COALESCE(?, name_color),
-           profile_custom = COALESCE(?, profile_custom)
+           profile_custom = COALESCE(?, profile_custom), profile_font = COALESCE(?, profile_font)
          WHERE id = ?",
     )
     .bind(&display_name)
@@ -308,10 +327,12 @@ pub async fn update_profile(
     .bind(&still)
     .bind(&banner)
     .bind(&font_media)
+    .bind(&card_font_media)
     .bind(&bio)
     .bind(&input.name_font)
     .bind(&name_color)
     .bind(&custom_json)
+    .bind(&input.profile_font)
     .bind(user.id)
     .execute(&mut *tx)
     .await?;
@@ -347,6 +368,7 @@ pub async fn update_profile(
         (old_still, &still),
         (old_banner, &banner),
         (old_font_media, &font_media),
+        (old_card_font_media, &card_font_media),
     ] {
         if let Some(old) = old.filter(|old| new.as_ref() != Some(old)) {
             media::discard(&state, &old).await?;

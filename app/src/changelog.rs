@@ -3,7 +3,7 @@
 use crate::{js, local_store, ui::Icon};
 use dioxus::prelude::*;
 
-pub const APP_VERSION: &str = "0.6.0";
+pub const APP_VERSION: &str = "0.6.1";
 const SEEN_KEY: &str = "goofychat.changelog_seen";
 
 pub struct Release {
@@ -14,6 +14,16 @@ pub struct Release {
 }
 
 pub const CHANGELOG: &[Release] = &[
+    Release {
+        version: "0.6.1",
+        date: "2026-11-29",
+        title: "Police du profil & éditeur rangé",
+        items: &[
+            ("Police du profil", "Choisissez une police intégrée ou importez un fichier .ttf/.otf/.woff2 pour toute votre carte de profil : bio, statut, badges, liens et livre d'or. Visible par tous."),
+            ("Nom assorti", "La police du nom peut maintenant être « Identique au profil »."),
+            ("Éditeur en catégories", "Modifier le profil s'organise en 8 catégories (Identité, À propos, Polices, Couleurs & thème, Avatar, Bannière & effets, Hymne, Livre d'or), avec l'aperçu en direct toujours visible."),
+        ],
+    },
     Release {
         version: "0.6.0",
         date: "2026-11-29",

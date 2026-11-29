@@ -45,6 +45,15 @@ pub fn valid_font(id: &str) -> bool {
     id.is_empty() || FONTS.iter().any(|f| f.id == id)
 }
 
+/// Reserved `User::name_font` value: the display name uses the profile font
+/// (`User::profile_font_media`, else `User::profile_font`, else the system font).
+pub const NAME_FONT_PROFILE: &str = "profile";
+
+/// `true` for what `User::name_font` accepts: [`valid_font`] or [`NAME_FONT_PROFILE`].
+pub fn valid_name_font(id: &str) -> bool {
+    id == NAME_FONT_PROFILE || valid_font(id)
+}
+
 /// `true` for "" (default colour) and for any `#rrggbb` colour (6 hex digits, either case;
 /// the server stores it lowercase).
 pub fn valid_name_color(color: &str) -> bool {
@@ -73,6 +82,9 @@ mod tests {
     fn fonts() {
         assert!(valid_font("") && valid_font("bebas"));
         assert!(!valid_font("comic-sans"));
+        assert!(!valid_font(NAME_FONT_PROFILE), "the profile font cannot point at itself");
+        assert!(valid_name_font(NAME_FONT_PROFILE) && valid_name_font("") && valid_name_font("lora"));
+        assert!(!valid_name_font("comic-sans"));
     }
 
     fn text(t: &str, color: &str) -> Layer {
@@ -330,7 +342,7 @@ pub struct User {
     /// Lists show it; profiles (and hover on desktop) show `avatar`.
     #[serde(default)]
     pub avatar_still: Option<String>,
-    /// One of [`FONTS`] ids, or empty for the system font.
+    /// One of [`FONTS`] ids, empty for the system font, or [`NAME_FONT_PROFILE`].
     #[serde(default)]
     pub name_font: String,
     /// One of [`NAME_COLORS`], or empty for the default colour.
@@ -357,6 +369,12 @@ pub struct User {
     /// 0.6.0: mood emoji shown next to the display name.
     #[serde(default)]
     pub status_emoji: String,
+    /// Font of the whole profile card: one of [`FONTS`] ids, or empty for the system font.
+    #[serde(default)]
+    pub profile_font: String,
+    /// Uploaded `.ttf`/`.otf`/`.woff2` media id for the profile card; wins over `profile_font`.
+    #[serde(default)]
+    pub profile_font_media: Option<String>,
 }
 
 // ---- 0.6.0: profile customization & guestbook ----
@@ -670,6 +688,14 @@ pub struct Profile {
     pub name_font_media: Option<String>,
     #[serde(default)]
     pub remove_name_font_media: bool,
+    /// "" or one of [`FONTS`] ids for the whole profile card, or none to keep it.
+    #[serde(default)]
+    pub profile_font: Option<String>,
+    /// An uploaded font (`POST /api/me/font`) for the profile card, or none to keep it.
+    #[serde(default)]
+    pub profile_font_media: Option<String>,
+    #[serde(default)]
+    pub remove_profile_font_media: bool,
     /// 0.6.0: full profile customization payload.
     #[serde(default)]
     pub custom: Option<ProfileCustom>,

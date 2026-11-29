@@ -526,6 +526,9 @@ async fn old_databases_are_migrated() {
         .fetch_all(&db)
         .await
         .unwrap();
+    let fonts: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT profile_font, profile_font_media FROM users").fetch_all(&db).await.unwrap();
+    assert!(fonts.iter().all(|f| f == &(String::new(), None)), "old users have the default profile font");
     sqlx::query("SELECT reply_to, deleted, edited_at FROM messages")
         .fetch_all(&db)
         .await
@@ -927,7 +930,7 @@ async fn stories_lifecycle_and_worker_api() {
     let app = api::router(state.clone());
     let worker = api::internal_router(state.clone());
     let (alice, alice_id) = account(&app, "alice").await;
-    let (bob, bob_id) = account(&app, "bob").await;
+    let (bob, _bob_id) = account(&app, "bob").await;
     let (eve, _) = account(&app, "eve").await;
     befriend(&app, &alice, alice_id, &bob, "bob").await;
 
@@ -1693,4 +1696,88 @@ async fn custom_font_profile_customization_and_guestbook() {
     assert_eq!(list.as_array().unwrap().len(), 1);
     assert_eq!(call(&app, "DELETE", &format!("{gb_url}/{entry_id}"), &eve, Value::Null).await.0, StatusCode::FORBIDDEN);
     assert_eq!(call(&app, "DELETE", &format!("{gb_url}/{entry_id}"), &alice, Value::Null).await.0, StatusCode::NO_CONTENT);
+}
+
+async fn media_exists(state: &state::AppState, id: &str) -> bool {
+    sqlx::query("SELECT 1 FROM media WHERE id = ?").bind(id).fetch_optional(&state.db).await.unwrap().is_some()
+}
+
+#[tokio::test]
+async fn profile_card_font_bundled_uploaded_and_cleanup() {
+    let state = roomy_state(&fake_services().await).await;
+    let app = api::router(state.clone());
+    let (alice, alice_id) = account(&app, "alice").await;
+    let (bob, _) = account(&app, "bob").await;
+    befriend(&app, &alice, alice_id, &bob, "bob").await;
+    let put = |body: Value| {
+        let app = app.clone();
+        let alice = alice.clone();
+        async move { call(&app, "PUT", "/api/me", &alice, body).await }
+    };
+
+    // Bundled profile font: set, seen by friends, unknown ids refused, cleared with "".
+    let (st, me) = put(json!({"display_name": "Alice", "profile_font": "lora"})).await;
+    assert_eq!(st, StatusCode::OK, "{me}");
+    assert_eq!(me["profile_font"], "lora");
+    let (_, prof) = call(&app, "GET", &format!("/api/users/{alice_id}"), &bob, Value::Null).await;
+    assert_eq!(prof["user"]["profile_font"], "lora");
+    assert_eq!(put(json!({"display_name": "Alice", "profile_font": "comic-sans"})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        put(json!({"display_name": "Alice", "profile_font": "profile"})).await.0,
+        StatusCode::BAD_REQUEST,
+        "the profile font cannot be the reserved name value"
+    );
+    // The name can follow the profile font; other unknown name fonts stay refused.
+    let (st, me) = put(json!({"display_name": "Alice", "name_font": "profile"})).await;
+    assert_eq!(st, StatusCode::OK, "{me}");
+    assert_eq!(me["name_font"], "profile");
+    assert_eq!(me["profile_font"], "lora", "absent fields keep the profile font");
+    assert_eq!(put(json!({"display_name": "Alice", "name_font": "nope"})).await.0, StatusCode::BAD_REQUEST);
+    let (_, me) = put(json!({"display_name": "Alice", "profile_font": ""})).await;
+    assert_eq!(me["profile_font"], "");
+
+    // Uploaded profile font: only one's own font media.
+    let (_, png_media) = upload(&app, &alice, "image/png", &png(8, 8)).await;
+    let refused = put(json!({"display_name": "Alice", "profile_font_media": png_media["id"]})).await;
+    assert_eq!(refused.0, StatusCode::BAD_REQUEST, "{}", refused.1);
+    let (_, bobs_font) = upload_to(&app, "/api/me/font", &bob, "b.ttf", "font/ttf", b"\x00\x01\x00\x00bob-font").await;
+    let refused = put(json!({"display_name": "Alice", "profile_font_media": bobs_font["id"]})).await;
+    assert_eq!(refused.0, StatusCode::BAD_REQUEST, "{}", refused.1);
+    let (st, font) = upload_to(&app, "/api/me/font", &alice, "card.otf", "font/otf", b"OTTOcard-font").await;
+    assert_eq!(st, StatusCode::OK, "{font}");
+    let font_id = font["id"].as_str().unwrap().to_string();
+    let (st, me) = put(json!({"display_name": "Alice", "profile_font": "caveat", "profile_font_media": font_id})).await;
+    assert_eq!(st, StatusCode::OK, "{me}");
+    assert_eq!(me["profile_font_media"], json!(font_id));
+    assert_eq!(me["profile_font"], "caveat");
+    let (_, prof) = call(&app, "GET", &format!("/api/users/{alice_id}"), &bob, Value::Null).await;
+    assert_eq!(prof["user"]["profile_font_media"], json!(font_id));
+
+    // In use while set: an old client's save (no font fields) and the hourly cleanup keep it.
+    let (_, me) = put(json!({"display_name": "Alice 2"})).await;
+    assert_eq!(me["profile_font_media"], json!(font_id));
+    assert!(crate::media::in_use(&state, &font_id).await.unwrap());
+    age_and_clean(&state, &json!(font_id)).await;
+    assert!(media_exists(&state, &font_id).await);
+
+    // Removed: the file goes with it.
+    let (st, me) = put(json!({"display_name": "Alice", "remove_profile_font_media": true})).await;
+    assert_eq!(st, StatusCode::OK, "{me}");
+    assert_eq!(me["profile_font_media"], Value::Null);
+    assert_eq!(me["profile_font"], "caveat", "the bundled choice stays");
+    assert!(!media_exists(&state, &font_id).await);
+    assert_eq!(file_status(&app, &json!(font_id)).await, StatusCode::NOT_FOUND);
+
+    // Replaced: the previous upload is discarded; account deletion removes the current one.
+    let (_, first) = upload_to(&app, "/api/me/font", &alice, "a.woff2", "font/woff2", b"wOF2first").await;
+    let (_, second) = upload_to(&app, "/api/me/font", &alice, "b.woff2", "font/woff2", b"wOF2second").await;
+    let first_id = first["id"].as_str().unwrap().to_string();
+    let second_id = second["id"].as_str().unwrap().to_string();
+    assert_eq!(put(json!({"display_name": "Alice", "profile_font_media": first_id})).await.0, StatusCode::OK);
+    assert_eq!(put(json!({"display_name": "Alice", "profile_font_media": second_id})).await.0, StatusCode::OK);
+    assert!(!media_exists(&state, &first_id).await);
+    assert!(media_exists(&state, &second_id).await);
+    let right = json!({"password": "motdepasse"});
+    assert_eq!(call(&app, "POST", "/api/account/delete", &alice, right).await.0, StatusCode::NO_CONTENT);
+    assert!(!media_exists(&state, &second_id).await);
 }

@@ -146,6 +146,7 @@ fn unused(id: &str) -> String {
          AND NOT EXISTS (SELECT 1 FROM users WHERE avatar_still = {id})
          AND NOT EXISTS (SELECT 1 FROM users WHERE banner = {id})
          AND NOT EXISTS (SELECT 1 FROM users WHERE name_font_media = {id})
+         AND NOT EXISTS (SELECT 1 FROM users WHERE profile_font_media = {id})
          AND NOT EXISTS (SELECT 1 FROM profile_media WHERE media_id = {id})
          AND NOT EXISTS (SELECT 1 FROM profile_guestbook WHERE sticker_media = {id})
          AND NOT EXISTS (SELECT 1 FROM stories WHERE media_id = {id})

@@ -33,6 +33,8 @@ struct MessageRow {
     name_color: String,
     name_font_media: Option<String>,
     profile_custom: String,
+    profile_font: String,
+    profile_font_media: Option<String>,
     edited_at: Option<i64>,
     media_id: Option<String>,
     mime: Option<String>,
@@ -111,6 +113,8 @@ impl From<MessageRow> for Message {
             name_font: r.name_font,
             name_color: r.name_color,
             name_font_media: r.name_font_media,
+            profile_font: r.profile_font,
+            profile_font_media: r.profile_font_media,
             ..Default::default()
         };
         crate::profiles::hydrate_user_cosmetics(&mut sender, &r.profile_custom);
@@ -137,6 +141,7 @@ impl From<MessageRow> for Message {
 
 const SELECT: &str = "SELECT m.id, m.conversation_id, m.body, m.created_at, m.deleted, m.edited_at,
     u.id AS sender_id, u.username, u.display_name, u.avatar, u.avatar_still, u.name_font, u.name_color, u.name_font_media, u.profile_custom,
+    u.profile_font, u.profile_font_media,
     f.id AS media_id, f.mime, f.name, f.size,
     m.reply_to, ru.display_name AS reply_sender, r.body AS reply_body,
     rf.mime AS reply_mime, r.deleted AS reply_deleted,

@@ -69,6 +69,12 @@ pub fn Icon(name: &'static str) -> Element {
         "reply" => "M9 17l-5-5 5-5M4 12h11a5 5 0 0 1 5 5v2",
         "undo" => "M3 7v6h6M21 17a9 9 0 0 0-15-6.7L3 13",
         "crop" => "M6 2v14a2 2 0 0 0 2 2h14M18 22V8a2 2 0 0 0-2-2H2",
+        // Profile editor categories
+        "user" => "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z",
+        "info" => "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM12 16v-4M12 8h.01",
+        "droplet" => "M12 2.7l5.7 5.7a8 8 0 1 1-11.3 0z",
+        "frame" => "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 13a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6.5 18.5a6 6 0 0 1 11 0",
+        "sparkles" => "M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9zM19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9z",
         _ => "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z",
     };
     rsx! { svg { view_box: "0 0 24 24", path { d: path } } }
@@ -238,7 +244,13 @@ pub fn name_class(font: &str) -> String {
 /// animated effect, and mood emoji.
 #[component]
 pub fn Name(user: User) -> Element {
-    let mut class = name_class(&user.name_font);
+    // "Identique au profil": the profile card font replaces the name's own choices.
+    let (font, font_media) = if user.name_font == proto::NAME_FONT_PROFILE {
+        (&user.profile_font, &user.profile_font_media)
+    } else {
+        (&user.name_font, &user.name_font_media)
+    };
+    let mut class = name_class(font);
     if !user.name_effect.is_empty() {
         class.push_str(&format!(" name-fx name-fx-{}", user.name_effect));
     }
@@ -261,7 +273,7 @@ pub fn Name(user: User) -> Element {
         }
         style.push_str(&format!("--nc2: {c2}"));
     }
-    if let Some(fid) = &user.name_font_media {
+    if let Some(fid) = font_media {
         crate::fonts::ensure_profile_font(fid);
         if !style.is_empty() {
             style.push_str("; ");
