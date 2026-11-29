@@ -11,7 +11,14 @@ Since 0.5.0: text, stickers and a song over story and chat-camera photos and
 videos; a sticker library (import an image whole or cut it out, send stickers,
 save other people's); 24-hour notes (100 characters plus a song, a sticker or a
 short video) on top of the Messages tab; and every friend with their online
-status on the home row. People can block each other,
+status on the home row. Since 0.6.0: un-mirrored front-camera photos, an in-app changelog modal on each update
+and in Settings, 10 profile customizations (card theme, animated name effects,
+animated avatar frames & shapes, live canvas particles, card & banner styles,
+profile anthem, sticker scrapbook, mood status/pronouns/badges, clickable social links,
+rich bio, and friend guestbook), custom `.ttf`/`.otf`/`.woff2` fonts for the app and
+profile names, a 29-token custom color palette editor with 14 presets, custom `.mp3`
+ringtones, and 24-hour temporary large file sharing up to 1 GB (excluded from user
+storage quotas). People can block each other,
 leave groups, delete their messages and delete their account. Each device can
 change the theme, accent colour, bubble style and colours, message font, chat
 wallpaper, text size, reduced motion and ringtone. The interface is in French.
@@ -57,7 +64,8 @@ during the image build.
   only during `ARCHIVE_HOURS`. It talks to the server over the private Docker
   network on port `8081` (never published).
 - Per-user media storage quota defaults to 5 GB (`USER_QUOTA_MB=5120`), shared
-  across messages, profile media and archived stories.
+  across messages, profile media and archived stories. Temporary large files up to 1 GB
+  expire after 24 hours and have their own server cap (`TEMP_QUOTA_MB=20480`).
 - All data is in the `goofychat_data` Docker volume. Back it up. It includes
   `secret.key`, which signs music, photo and story links and encrypts the stored
   FileBrowser passwords. Losing it means everyone must link their photos again.

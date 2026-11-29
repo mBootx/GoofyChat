@@ -1,0 +1,137 @@
+//! In-app changelog modal shown once per version update and accessible from Settings.
+
+use crate::{js, local_store, ui::Icon};
+use dioxus::prelude::*;
+
+pub const APP_VERSION: &str = "0.6.0";
+const SEEN_KEY: &str = "goofychat.changelog_seen";
+
+pub struct Release {
+    pub version: &'static str,
+    pub date: &'static str,
+    pub title: &'static str,
+    pub items: &'static [(&'static str, &'static str)],
+}
+
+pub const CHANGELOG: &[Release] = &[
+    Release {
+        version: "0.6.0",
+        date: "2026-11-29",
+        title: "Personnalisation extrême & gros fichiers",
+        items: &[
+            ("Profil ultra-custom", "Thème de carte complet, effets de nom animés, cadres & formes d'avatar, particules animées, styles de carte/bannière, hymne musical, scrapbook de stickers, badges, liens sociaux, bio enrichie et livre d'or."),
+            ("Polices .ttf importées", "Importez n'importe quelle police .ttf/.otf/.woff2 pour toute l'application ou pour votre nom de profil visible par tous."),
+            ("Palette sur mesure", "Personnalisez chaque couleur d'élément individuellement ou choisissez parmi 14 presets (AMOLED, Catppuccin, Cyberpunk, Terminal…)."),
+            ("Sonneries .mp3", "Importez vos propres fichiers .mp3 comme sonnerie d'appel personnalisée."),
+            ("Gros fichiers (1 Go · 24h)", "Envoyez des fichiers jusqu'à 1 Go en discussion sans compter dans votre quota : ils expirent automatiquement au bout de 24 h."),
+            ("Caméra corrigée", "Les photos prises avec la caméra frontale ne sont plus inversées en miroir lors de l'enregistrement."),
+            ("Nouveautés intégrées", "Ce journal des modifications s'ouvre après chaque mise à jour et reste consultable dans les Réglages."),
+        ],
+    },
+    Release {
+        version: "0.5.0",
+        date: "2026-11-29",
+        title: "Stickers, Notes & Décors",
+        items: &[
+            ("Bibliothèque de stickers", "Importez ou découpez au lasso vos propres stickers avec contour blanc."),
+            ("Notes 24 h", "Partagez une humeur, une chanson ou une courte vidéo en haut des Messages."),
+            ("Décors sur stories & photos", "Ajoutez textes, stickers et musiques sur vos stories et photos."),
+            ("Glisser pour répondre", "Glissez un message vers la gauche pour y répondre rapidement."),
+        ],
+    },
+    Release {
+        version: "0.4.0",
+        date: "2026-11-28",
+        title: "Stories, Amis & Bureau",
+        items: &[
+            ("Stories 24 h & archives", "Publiez photos et vidéos avec archive privée et vues."),
+            ("Profils enrichis", "Bannières, avatars animés, couleurs et polices de nom."),
+            ("Application bureau", "Zone de notification, lancement au démarrage et mises à jour automatiques."),
+        ],
+    },
+];
+
+pub async fn current_version() -> String {
+    let v = js::app_version().await.as_string().unwrap_or_default();
+    let trimmed = v.trim().to_string();
+    if trimmed.is_empty() {
+        APP_VERSION.to_string()
+    } else {
+        trimmed
+    }
+}
+
+pub fn should_show(version: &str) -> bool {
+    match local_store::ls_get(SEEN_KEY) {
+        Some(seen) => seen.trim() != version.trim(),
+        None => true,
+    }
+}
+
+pub fn mark_seen(version: &str) {
+    local_store::ls_set(SEEN_KEY, version.trim());
+}
+
+#[component]
+pub fn ChangelogModal(version: String, on_close: EventHandler<()>) -> Element {
+    let mut show_older = use_signal(|| false);
+    let latest = &CHANGELOG[0];
+    let older = &CHANGELOG[1..];
+
+    let ver = use_signal(|| version);
+    let close = move |_| {
+        mark_seen(&ver());
+        on_close.call(());
+    };
+
+    rsx! {
+        div { class: "backdrop changelog-backdrop", onclick: close,
+            div { class: "sheet changelog-sheet", onclick: |e| e.stop_propagation(),
+                div { class: "changelog-head",
+                    div {
+                        span { class: "changelog-badge", "Nouveautés v{latest.version}" }
+                        h2 { "{latest.title}" }
+                        div { class: "hint", "Publié le {latest.date}" }
+                    }
+                    button { class: "icon", title: "Fermer", onclick: close, Icon { name: "hangup" } }
+                }
+                div { class: "changelog-body",
+                    ul { class: "changelog-list",
+                        for (title, desc) in latest.items.iter() {
+                            li { class: "changelog-item",
+                                b { "{title}" }
+                                span { "{desc}" }
+                            }
+                        }
+                    }
+                    if !older.is_empty() {
+                        button {
+                            class: "link changelog-toggle",
+                            onclick: move |_| show_older.set(!show_older()),
+                            if show_older() { "Masquer les versions précédentes" } else { "Voir les versions précédentes" }
+                        }
+                        if show_older() {
+                            for rel in older.iter() {
+                                div { key: "{rel.version}", class: "changelog-old",
+                                    div { class: "changelog-old-head",
+                                        b { "v{rel.version} — {rel.title}" }
+                                        span { class: "hint", "{rel.date}" }
+                                    }
+                                    ul { class: "changelog-list",
+                                        for (t, d) in rel.items.iter() {
+                                            li { class: "changelog-item",
+                                                b { "{t}" }
+                                                span { "{d}" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                button { class: "primary", onclick: close, "C'est parti !" }
+            }
+        }
+    }
+}

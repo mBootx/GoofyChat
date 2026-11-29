@@ -573,5 +573,8 @@ pub async fn expire_loop(state: AppState) {
         if let Err(e) = expire(&state, now_ms()).await {
             tracing::error!("stories: {}", e.1);
         }
+        if let Err(e) = crate::temp_files::cleanup(&state).await {
+            tracing::error!("temp_files: {}", e.1);
+        }
     }
 }

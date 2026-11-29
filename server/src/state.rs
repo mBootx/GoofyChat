@@ -14,6 +14,7 @@ pub struct Config {
     pub max_upload: u64,
     pub user_quota: u64,
     pub total_quota: u64,
+    pub temp_quota: u64,
     /// Host name of the TURN server, empty to disable.
     pub turn_host: String,
     pub turn_secret: String,
@@ -45,6 +46,7 @@ impl Config {
             max_upload: mb("MAX_UPLOAD_MB", "100"),
             user_quota: mb("USER_QUOTA_MB", "5120"),
             total_quota: mb("TOTAL_QUOTA_MB", "51200"),
+            temp_quota: mb("TEMP_QUOTA_MB", "20480"),
             turn_host: var("TURN_HOST", ""),
             turn_secret: var("TURN_SECRET", ""),
             invite_code: var("INVITE_CODE", "").trim().to_string(),
@@ -126,6 +128,12 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         ("stories", "track_album", "TEXT"),
         ("stories", "track_duration", "INTEGER"),
         ("stories", "track_cover", "INTEGER"),
+        // 0.6.0
+        ("users", "name_font_media", "TEXT"),
+        ("users", "profile_custom", "TEXT NOT NULL DEFAULT '{}'"),
+        ("messages", "temp_file_id", "TEXT"),
+        ("messages", "temp_file_name", "TEXT"),
+        ("messages", "temp_file_size", "INTEGER"),
     ];
     for (table, column, kind) in COLUMNS {
         let found = sqlx::query("SELECT 1 FROM pragma_table_info(?) WHERE name = ?")
@@ -231,6 +239,7 @@ pub struct AppState {
 impl AppState {
     pub async fn new(config: Config) -> Result<Self, Box<dyn std::error::Error>> {
         tokio::fs::create_dir_all(config.data_dir.join("media")).await?;
+        tokio::fs::create_dir_all(config.data_dir.join("temp_files")).await?;
         let secret = load_secret(&config.data_dir)?;
         let agent = concat!("GoofyChat/", env!("CARGO_PKG_VERSION"));
         let http = reqwest::Client::builder()

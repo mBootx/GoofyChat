@@ -2,21 +2,29 @@ mod activity;
 mod api;
 mod call;
 mod camera;
+mod changelog;
 mod chat;
 mod decor;
+mod fonts;
 mod friends;
 mod home;
+mod js;
 mod links;
+mod local_store;
 mod music;
 mod nav;
 mod notes;
+mod palette;
+mod particles;
 mod photos;
-mod js;
 mod profile;
+mod rich_text;
+mod ringtone;
 mod screens;
 mod settings;
 mod stickers;
 mod stories;
+mod temp_files;
 mod theme;
 mod ui;
 
@@ -79,6 +87,8 @@ pub enum Overlay {
     Note { user_id: i64 },
     /// 0.5.0: import an image and make a sticker, whole or cut out (`stickers::StickerMaker`).
     StickerMaker,
+    /// 0.6.0: release changelog modal (`changelog::ChangelogModal`).
+    Changelog,
 }
 
 /// A newer desktop release, found by the desktop shell.
@@ -513,6 +523,21 @@ fn App() -> Element {
         stickers: Signal::new(vec![]),
     });
     let mut call = use_signal(call::CallView::default);
+    let mut app_ver = use_signal(|| changelog::APP_VERSION.to_string());
+
+    // First-open-after-update changelog check + version resolution + Rust theme/font/ringtone init.
+    use_hook(move || {
+        palette::apply_current();
+        ringtone::install_bridge();
+        spawn(async move {
+            fonts::init_app_font().await;
+            let v = changelog::current_version().await;
+            app_ver.set(v.clone());
+            if changelog::should_show(&v) {
+                ctx.open_overlay(Overlay::Changelog);
+            }
+        });
+    });
 
     // Desktop: layout width, Escape, window focus, updates and the unread count.
     use_hook(move || {
@@ -650,8 +675,19 @@ fn App() -> Element {
                             Overlay::NoteEditor => rsx! { notes::NoteEditor {} },
                             Overlay::Note { user_id } => rsx! { notes::NoteViewer { key: "{user_id}", user_id } },
                             Overlay::StickerMaker => rsx! { stickers::StickerMaker {} },
+                            Overlay::Changelog => rsx! {
+                                changelog::ChangelogModal {
+                                    version: app_ver(),
+                                    on_close: move |_| ctx.close_overlay(),
+                                }
+                            },
                         }
                     }
+                }
+            } else if matches!(overlay, Some(Overlay::Changelog)) {
+                changelog::ChangelogModal {
+                    version: app_ver(),
+                    on_close: move |_| ctx.close_overlay(),
                 }
             }
             if let Some(found) = update {

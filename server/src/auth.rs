@@ -56,7 +56,7 @@ fn too_many() -> Error {
 
 /// The columns of a [`UserRow`], for a query where `users` is aliased `u`.
 pub const USER_COLS: &str =
-    "u.id, u.username, u.display_name, u.avatar, u.avatar_still, u.name_font, u.name_color";
+    "u.id, u.username, u.display_name, u.avatar, u.avatar_still, u.name_font, u.name_color, u.name_font_media, u.profile_custom";
 
 #[derive(sqlx::FromRow)]
 pub struct UserRow {
@@ -67,11 +67,13 @@ pub struct UserRow {
     avatar_still: Option<String>,
     name_font: String,
     name_color: String,
+    name_font_media: Option<String>,
+    profile_custom: String,
 }
 
 impl From<UserRow> for User {
     fn from(r: UserRow) -> Self {
-        User {
+        let mut user = User {
             id: r.id,
             username: r.username,
             display_name: r.display_name,
@@ -79,7 +81,11 @@ impl From<UserRow> for User {
             avatar_still: r.avatar_still,
             name_font: r.name_font,
             name_color: r.name_color,
-        }
+            name_font_media: r.name_font_media,
+            ..Default::default()
+        };
+        crate::profiles::hydrate_user_cosmetics(&mut user, &r.profile_custom);
+        user
     }
 }
 

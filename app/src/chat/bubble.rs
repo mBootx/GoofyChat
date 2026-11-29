@@ -1,13 +1,13 @@
 //! One message bubble, its attachments and the long-press menu (contract 0.4.0 §7.6).
 
 use crate::{
-    api, js,
+    api, js, temp_files,
     ui::{self, Icon},
     Ctx,
 };
 use dioxus::core::spawn_forever;
 use dioxus::prelude::*;
-use proto::{Conversation, Media, Message, NoteQuote, Quote, React, REACTIONS};
+use proto::{Conversation, Media, Message, NoteQuote, Quote, React, TempFile, REACTIONS};
 
 /// Adds the reaction, or removes it when it is already the user's.
 pub fn toggle_reaction(ctx: Ctx, message: &Message, emoji: String) {
@@ -175,6 +175,9 @@ pub fn Bubble(
             }
             if let Some(track) = m.track.clone().filter(|_| !m.deleted) {
                 crate::music::TrackCard { track, slot: format!("msg:{}", m.id) }
+            }
+            if let Some(tf) = m.temp_file.clone().filter(|_| !m.deleted) {
+                TempFileCard { file: tf, mine }
             }
             if !m.body.is_empty() {
                 div { class: "text",
@@ -434,6 +437,37 @@ pub fn MessageMenu(message: Message, x: f64, y: f64, locked: bool, on_close: Eve
                     },
                     Icon { name: "trash" }
                     if confirm_delete() { "Confirmer la suppression" } else { "Supprimer pour tout le monde" }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn TempFileCard(file: TempFile, mine: bool) -> Element {
+    let expired = file.expired || file.expires_at <= (crate::local_store::now_ms() as i64);
+    let size_txt = temp_files::format_size(file.size);
+    let ttl_txt = if expired {
+        "Expiré (24 h)".to_string()
+    } else {
+        temp_files::format_remaining(file.expires_at)
+    };
+    let cls = if expired { "temp-file-card expired" } else { "temp-file-card" };
+    let url = temp_files::temp_file_url(&file.id);
+    let _ = mine;
+    rsx! {
+        div { class: "{cls}",
+            div { class: "temp-file-meta",
+                b { "{file.name}" }
+                small { "{size_txt} · {ttl_txt}" }
+            }
+            if !expired {
+                a {
+                    class: "temp-file-dl",
+                    href: "{url}",
+                    download: "{file.name}",
+                    title: "Télécharger",
+                    Icon { name: "download" }
                 }
             }
         }

@@ -17,6 +17,7 @@ mod profiles;
 mod state;
 mod stickers;
 mod stories;
+mod temp_files;
 mod ws;
 
 #[cfg(test)]

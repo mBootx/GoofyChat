@@ -143,6 +143,16 @@ pub fn Settings() -> Element {
                     DesktopSettings {}
                 }
 
+                h3 { "À propos" }
+                div { class: "version-row",
+                    span { class: "hint", "Goofy Chat v{crate::changelog::APP_VERSION}" }
+                    button {
+                        class: "link",
+                        onclick: move |_| ctx.open_overlay(crate::Overlay::Changelog),
+                        "Voir les nouveautés"
+                    }
+                }
+
                 h3 { "Compte" }
                 button { class: "link", onclick: logout, "Se déconnecter" }
                 div { class: "hint", "Supprimer le compte efface définitivement vos messages, vos fichiers et vos discussions privées." }

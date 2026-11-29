@@ -31,6 +31,8 @@ struct MessageRow {
     avatar_still: Option<String>,
     name_font: String,
     name_color: String,
+    name_font_media: Option<String>,
+    profile_custom: String,
     edited_at: Option<i64>,
     media_id: Option<String>,
     mime: Option<String>,
@@ -51,6 +53,11 @@ struct MessageRow {
     sticker: bool,
     layers: String,
     note_quote: Option<String>,
+    temp_file_id: Option<String>,
+    temp_file_name: Option<String>,
+    temp_file_size: Option<i64>,
+    tf_mime: Option<String>,
+    tf_expires_at: Option<i64>,
 }
 
 /// Builds the message; the state signs the track key.
@@ -84,18 +91,33 @@ impl From<MessageRow> for Message {
             mime: r.reply_mime,
             sticker: r.reply_sticker.unwrap_or(false),
         });
+        let temp_file = r.temp_file_id.map(|id| {
+            let expired = r.tf_expires_at.map(|e| e <= now_ms()).unwrap_or(true);
+            TempFile {
+                id,
+                name: r.temp_file_name.unwrap_or_else(|| "fichier".into()),
+                mime: r.tf_mime.unwrap_or_else(|| "application/octet-stream".into()),
+                size: r.temp_file_size.unwrap_or(0),
+                expires_at: r.tf_expires_at.unwrap_or(0),
+                expired,
+            }
+        });
+        let mut sender = User {
+            id: r.sender_id,
+            username: r.username,
+            display_name: r.display_name,
+            avatar: r.avatar,
+            avatar_still: r.avatar_still,
+            name_font: r.name_font,
+            name_color: r.name_color,
+            name_font_media: r.name_font_media,
+            ..Default::default()
+        };
+        crate::profiles::hydrate_user_cosmetics(&mut sender, &r.profile_custom);
         Message {
             id: r.id,
             conversation_id: r.conversation_id,
-            sender: User {
-                id: r.sender_id,
-                username: r.username,
-                display_name: r.display_name,
-                avatar: r.avatar,
-                avatar_still: r.avatar_still,
-                name_font: r.name_font,
-                name_color: r.name_color,
-            },
+            sender,
             body: r.body,
             media,
             created_at: r.created_at,
@@ -108,20 +130,23 @@ impl From<MessageRow> for Message {
             sticker: r.sticker,
             layers: stickers::parse_layers(&r.layers),
             note: r.note_quote.and_then(|json| serde_json::from_str(&json).ok()),
+            temp_file,
         }
     }
 }
 
 const SELECT: &str = "SELECT m.id, m.conversation_id, m.body, m.created_at, m.deleted, m.edited_at,
-    u.id AS sender_id, u.username, u.display_name, u.avatar, u.avatar_still, u.name_font, u.name_color,
+    u.id AS sender_id, u.username, u.display_name, u.avatar, u.avatar_still, u.name_font, u.name_color, u.name_font_media, u.profile_custom,
     f.id AS media_id, f.mime, f.name, f.size,
     m.reply_to, ru.display_name AS reply_sender, r.body AS reply_body,
     rf.mime AS reply_mime, r.deleted AS reply_deleted,
     r.sticker AS reply_sticker,
     m.track_id, m.track_title, m.track_artist, m.track_album, m.track_duration, m.track_cover,
-    m.sticker, m.layers, m.note_quote
+    m.sticker, m.layers, m.note_quote,
+    m.temp_file_id, m.temp_file_name, m.temp_file_size, tf.mime AS tf_mime, tf.expires_at AS tf_expires_at
     FROM messages m JOIN users u ON u.id = m.sender_id
     LEFT JOIN media f ON f.id = m.media_id
+    LEFT JOIN temp_files tf ON tf.id = m.temp_file_id
     LEFT JOIN messages r ON r.id = m.reply_to
     LEFT JOIN users ru ON ru.id = r.sender_id
     LEFT JOIN media rf ON rf.id = r.media_id";
@@ -257,11 +282,20 @@ pub async fn send(
     // A sticker comes alone, from the sender's library.
     let sticker = input.sticker_id.is_some();
     if sticker
-        && (!body.is_empty() || input.media_id.is_some() || input.track_id.is_some() || !input.layers.is_empty())
+        && (!body.is_empty()
+            || input.media_id.is_some()
+            || input.track_id.is_some()
+            || input.temp_file_id.is_some()
+            || !input.layers.is_empty())
     {
         return Err(bad("Un sticker s'envoie seul."));
     }
-    if body.is_empty() && input.media_id.is_none() && input.track_id.is_none() && !sticker {
+    if body.is_empty()
+        && input.media_id.is_none()
+        && input.track_id.is_none()
+        && input.temp_file_id.is_none()
+        && !sticker
+    {
         return Err(bad("Message vide."));
     }
     if body.chars().count() > 4000 {
@@ -293,6 +327,24 @@ pub async fn send(
         return Err(bad("Le texte et les stickers vont sur une photo ou une vidéo."));
     }
     let layer_media = stickers::check_layers(&state, &input.layers).await?;
+    let temp_file = match &input.temp_file_id {
+        Some(tf_id) => {
+            let row: Option<(String, i64, bool, i64)> = sqlx::query_as(
+                "SELECT name, size, complete, expires_at FROM temp_files WHERE id = ? AND owner_id = ?",
+            )
+            .bind(tf_id)
+            .bind(user.id)
+            .fetch_optional(&state.db)
+            .await?;
+            let (tf_name, tf_size, complete, expires_at) =
+                row.ok_or_else(|| bad("Fichier temporaire introuvable."))?;
+            if !complete || expires_at <= now_ms() {
+                return Err(bad("Fichier temporaire incomplet ou expiré."));
+            }
+            Some((tf_id.clone(), tf_name, tf_size))
+        }
+        None => None,
+    };
     let note = match input.note_user_id {
         Some(author) => Some(notes::quote_for_reply(&state, user.id, id, author).await?),
         None => None,
@@ -316,8 +368,8 @@ pub async fn send(
     let message_id = sqlx::query(
         "INSERT INTO messages (conversation_id, sender_id, body, media_id, reply_to, created_at,
            track_id, track_title, track_artist, track_album, track_duration, track_cover,
-           sticker, layers, note_quote)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+           sticker, layers, note_quote, temp_file_id, temp_file_name, temp_file_size)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(user.id)
@@ -334,6 +386,9 @@ pub async fn send(
     .bind(sticker)
     .bind(stickers::layers_json(&input.layers))
     .bind(note_json)
+    .bind(temp_file.as_ref().map(|(i, _, _)| i))
+    .bind(temp_file.as_ref().map(|(_, n, _)| n))
+    .bind(temp_file.as_ref().map(|(_, _, s)| *s))
     .execute(&mut *tx)
     .await?
     .last_insert_rowid();
@@ -359,21 +414,21 @@ pub async fn edit(
         return Err(Error(StatusCode::FORBIDDEN, "Vous ne pouvez modifier que vos messages.".into()));
     }
     require_open(&state, conversation, &members, user.id).await?;
-    let (old, media_id, track_id, sticker): (String, Option<String>, Option<String>, bool) =
-        sqlx::query_as("SELECT body, media_id, track_id, sticker FROM messages WHERE id = ?")
+    let (old, media_id, track_id, sticker, temp_file_id): (String, Option<String>, Option<String>, bool, Option<String>) =
+        sqlx::query_as("SELECT body, media_id, track_id, sticker, temp_file_id FROM messages WHERE id = ?")
             .bind(id)
             .fetch_one(&state.db)
             .await?;
     // A song alone or a sticker has no text to edit; a photo with a song keeps its
     // caption editable. Media, song, layers and note quote are kept.
-    if sticker || (track_id.is_some() && media_id.is_none()) {
+    if sticker || (track_id.is_some() && media_id.is_none() && temp_file_id.is_none()) {
         return Err(bad("Ce message ne peut pas être modifié."));
     }
     let body = input.body.trim().to_string();
     if body.chars().count() > 4000 {
         return Err(bad("Message trop long."));
     }
-    if body.is_empty() && media_id.is_none() {
+    if body.is_empty() && media_id.is_none() && temp_file_id.is_none() {
         return Err(bad("Message vide."));
     }
     if body == old {
@@ -424,7 +479,8 @@ pub async fn delete(
     sqlx::query(
         "UPDATE messages SET deleted = 1, body = '', media_id = NULL, track_id = NULL, track_title = NULL,
            track_artist = NULL, track_album = NULL, track_duration = NULL, track_cover = NULL,
-           sticker = 0, layers = '', note_quote = NULL WHERE id = ?",
+           sticker = 0, layers = '', note_quote = NULL,
+           temp_file_id = NULL, temp_file_name = NULL, temp_file_size = NULL WHERE id = ?",
     )
         .bind(id)
         .execute(&mut *tx)

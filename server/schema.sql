@@ -17,7 +17,10 @@ CREATE TABLE IF NOT EXISTS users (
     -- "" or a proto::FONTS id.
     name_font     TEXT NOT NULL DEFAULT '',
     -- "" or #rrggbb (lowercase).
-    name_color    TEXT NOT NULL DEFAULT ''
+    name_color    TEXT NOT NULL DEFAULT '',
+    -- 0.6.0: custom uploaded font media id and JSON ProfileCustom.
+    name_font_media TEXT,
+    profile_custom  TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -74,7 +77,11 @@ CREATE TABLE IF NOT EXISTS messages (
     -- 0.5.0: JSON of Vec<proto::Layer> drawn over the media; '' = none.
     layers          TEXT NOT NULL DEFAULT '',
     -- 0.5.0: JSON of proto::NoteQuote, the note this message answers (copied when sent).
-    note_quote      TEXT
+    note_quote      TEXT,
+    -- 0.6.0: temporary 24h large file (up to 1 GB).
+    temp_file_id    TEXT,
+    temp_file_name  TEXT,
+    temp_file_size  INTEGER
 );
 
 -- goofysound (Navidrome) account of a user: never the password, only a
@@ -240,3 +247,38 @@ CREATE INDEX IF NOT EXISTS idx_messages_media ON messages(media_id);
 CREATE INDEX IF NOT EXISTS idx_members_user ON members(user_id);
 CREATE INDEX IF NOT EXISTS idx_media_owner ON media(owner_id);
 CREATE INDEX IF NOT EXISTS idx_blocks_blocked ON blocks(blocked_id);
+
+-- 0.6.0: media referenced inside a user's profile_custom (anthem audio, scrapbook stickers).
+CREATE TABLE IF NOT EXISTS profile_media (
+    user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    media_id TEXT NOT NULL REFERENCES media(id),
+    kind     TEXT NOT NULL,
+    PRIMARY KEY (user_id, media_id, kind)
+);
+CREATE INDEX IF NOT EXISTS idx_profile_media_media ON profile_media(media_id);
+
+-- 0.6.0: profile guestbook wall.
+CREATE TABLE IF NOT EXISTS profile_guestbook (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    author_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    body            TEXT NOT NULL DEFAULT '',
+    sticker_media   TEXT REFERENCES media(id),
+    created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_guestbook_profile ON profile_guestbook(profile_user_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_guestbook_sticker ON profile_guestbook(sticker_media);
+
+-- 0.6.0: temporary large files (up to 1 GB, 24h TTL, excluded from user media quota).
+CREATE TABLE IF NOT EXISTS temp_files (
+    id         TEXT PRIMARY KEY,
+    owner_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name       TEXT NOT NULL,
+    mime       TEXT NOT NULL,
+    size       INTEGER NOT NULL,
+    uploaded   INTEGER NOT NULL DEFAULT 0,
+    complete   INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_temp_files_expires ON temp_files(expires_at);

@@ -108,6 +108,33 @@ html.desktop textarea { user-select: text; -webkit-user-select: text; }
 /* Members sheet: the name opens the profile. */
 .person .person-name { flex: 1; min-width: 0; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 6px 0; }
 
+/* ---------- Large 24h temporary files (0.6.0) ---------- */
+.temp-upload-bar {
+  display: flex; align-items: center; gap: 10px; padding: 8px 14px;
+  background: var(--surface-2, var(--surface)); border-top: 1px solid var(--line);
+}
+.temp-upload-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; font-size: 13px; }
+.temp-upload-info b { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.temp-upload-info span { color: var(--muted); font-size: 12px; }
+.temp-upload-track { height: 5px; border-radius: 999px; background: var(--line); overflow: hidden; }
+.temp-upload-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent-2)); transition: width .15s linear; }
+.temp-file-card {
+  display: flex; align-items: center; gap: 10px; padding: 9px 11px; margin: 2px 0 4px;
+  border-radius: 12px; background: color-mix(in srgb, var(--bg) 65%, transparent);
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent); min-width: 220px; max-width: 310px;
+}
+.bubble.mine .temp-file-card { background: color-mix(in srgb, #000 18%, transparent); border-color: #ffffff30; }
+.temp-file-card.expired { opacity: .68; }
+.temp-file-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.temp-file-meta b { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.temp-file-meta small { font-size: 11px; opacity: .85; }
+.temp-file-dl {
+  width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; flex: none;
+  background: var(--accent); color: var(--on-accent, #fff); text-decoration: none;
+}
+.bubble.mine .temp-file-dl { background: #ffffff28; color: inherit; }
+.temp-file-dl svg { width: 18px; height: 18px; }
+
 /* ---------- Camera overlay (Overlay::Camera) ---------- */
 .camera { position: absolute; inset: 0; background: #000; color: #fff; overflow: hidden; touch-action: none; animation: msg-fade var(--dur-base) var(--ease-out); }
 .camera-live { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }

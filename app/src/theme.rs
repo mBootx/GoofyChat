@@ -2,12 +2,13 @@
 //! size, compact mode, ringtone and message sounds. Stored per device by
 //! `js/look.js`, applied at once.
 
-use crate::{api, js, music, ui::Icon, Ctx};
+use crate::{api, fonts, js, music, palette, ringtone, ui::Icon, Ctx};
 use dioxus::prelude::*;
 use futures_util::StreamExt;
 use gloo_timers::future::TimeoutFuture;
 use proto::Track;
 use serde::{Deserialize, Serialize};
+use wasm_bindgen::JsCast;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 struct Look {
@@ -60,9 +61,11 @@ struct RingTrack {
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 struct Sounds {
-    /// A built-in tone id, or "track".
+    /// A built-in tone id, "track", or "custom".
     ring: String,
     track: Option<RingTrack>,
+    #[serde(rename = "customRingId", default)]
+    custom_ring_id: String,
     /// Where the song starts, in seconds.
     start: f64,
     msg: bool,
@@ -90,14 +93,31 @@ fn load_sounds() -> Sounds {
     serde_json::from_str(&js::sounds_get()).unwrap_or(Sounds {
         ring: "classic".into(),
         track: None,
+        custom_ring_id: String::new(),
         start: 30.0,
         msg: false,
         msg_tone: "pop".into(),
     })
 }
 
-fn presets() -> Vec<Preset> {
-    serde_json::from_str(&js::look_presets()).unwrap_or_default()
+fn presets(mode: &str) -> Vec<Preset> {
+    let sys_dark = palette::system_prefers_dark();
+    palette::PRESETS
+        .iter()
+        .map(|p| {
+            let dark = p.force_dark || mode == "dark" || (mode != "light" && sys_dark);
+            let cols = if dark { p.dark } else { p.light };
+            Preset {
+                id: p.id.into(),
+                name: p.name.into(),
+                a: p.accent.into(),
+                b: p.accent_2.into(),
+                bg: cols[0].into(),
+                surface: cols[1].into(),
+                incoming: cols[5].into(),
+            }
+        })
+        .collect()
 }
 
 const MODES: [(&str, &str); 3] = [("auto", "Auto"), ("light", "Clair"), ("dark", "Sombre")];
@@ -180,24 +200,76 @@ fn Segments(options: Vec<(&'static str, &'static str)>, value: String, on_pick: 
 
 #[component]
 pub fn Appearance() -> Element {
+    let ctx = use_context::<Ctx>();
     let mut look = use_signal(load_look);
-    // Swatches depend on the mode in effect.
-    let mut swatches = use_signal(presets);
+    let mut overrides = use_signal(palette::load_overrides);
+    let mut swatches = use_signal(|| presets(&look.peek().mode));
+    let mut show_palette = use_signal(|| false);
+    let mut show_json = use_signal(|| false);
+    let mut json_input = use_signal(String::new);
+    let mut app_font = use_signal(fonts::app_font_meta);
+    let mut font_busy = use_signal(|| false);
+
+    let apply_now = move |next: &Look, ov: &palette::PaletteOverrides| {
+        let p = palette::preset_by_id(&next.preset);
+        let dark = p.force_dark || next.mode == "dark" || (next.mode != "light" && palette::system_prefers_dark());
+        palette::apply_palette(&next.preset, dark, &next.accent, &next.mine_color, &next.in_color, ov);
+    };
+
     let mut set = move |change: Box<dyn FnOnce(&mut Look)>| {
         let mut next = look.peek().clone();
         change(&mut next);
         if let Ok(json) = serde_json::to_string(&next) {
             js::look_set(&json);
         }
+        apply_now(&next, &overrides.peek());
+        swatches.set(presets(&next.mode));
         look.set(next);
-        swatches.set(presets());
     };
     let current = look();
+    let current_ov = overrides();
+    let p_cur = palette::preset_by_id(&current.preset);
+    let is_dark = p_cur.force_dark
+        || current.mode == "dark"
+        || (current.mode != "light" && palette::system_prefers_dark());
+    let resolved = palette::resolved_palette(
+        &current.preset,
+        is_dark,
+        &current.accent,
+        &current.mine_color,
+        &current.in_color,
+        &current_ov,
+    );
     let reduced = current.motion == "reduced";
     let accent_value = if current.accent.is_empty() {
         swatches.read().iter().find(|p| p.id == current.preset).map(|p| p.a.clone()).unwrap_or("#6c4cf1".into())
     } else {
         current.accent.clone()
+    };
+
+    let pick_app_font = move |e: FormEvent| {
+        let _ = e;
+        if font_busy() {
+            return;
+        }
+        let Some(win) = web_sys::window() else { return };
+        let Some(doc) = win.document() else { return };
+        let Some(el) = doc.get_element_by_id("app-font-file") else { return };
+        let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>() else { return };
+        let Some(files) = input.files() else { return };
+        let Some(file) = files.get(0) else { return };
+        input.set_value("");
+        font_busy.set(true);
+        spawn(async move {
+            match fonts::import_app_font(file).await {
+                Ok(meta) => {
+                    app_font.set(Some(meta));
+                    ctx.notify("Police de l'application appliquée !");
+                }
+                Err(err) => ctx.notify(err),
+            }
+            font_busy.set(false);
+        });
     };
 
     rsx! {
@@ -304,6 +376,151 @@ pub fn Appearance() -> Element {
             }
             span { class: crate::ui::pick(reduced, "switch on", "switch") }
         }
+
+        div { class: "setting-label", "Police personnalisée de l'application (.ttf)" }
+        div { class: "custom-asset-row",
+            span { class: "asset-name",
+                if let Some(meta) = app_font() {
+                    "{meta.name}"
+                } else {
+                    "Police par défaut (Inter)"
+                }
+            }
+            label { class: "upload-btn",
+                input {
+                    id: "app-font-file",
+                    r#type: "file",
+                    accept: ".ttf,.otf,.woff2,font/ttf,font/otf,font/woff2",
+                    disabled: font_busy(),
+                    onchange: pick_app_font,
+                }
+                if font_busy() { "Chargement…" } else { "Importer .ttf" }
+            }
+            if app_font().is_some() {
+                button {
+                    class: "link",
+                    onclick: move |_| {
+                        spawn(async move {
+                            fonts::clear_app_font().await;
+                            app_font.set(None);
+                            ctx.notify("Police réinitialisée.");
+                        });
+                    },
+                    "Réinitialiser"
+                }
+            }
+        }
+
+        div { class: "setting-label", "Palette sur mesure (chaque élément)" }
+        div { class: "palette-actions",
+            button {
+                class: "ghost",
+                onclick: move |_| show_palette.set(!show_palette()),
+                if show_palette() {
+                    "Masquer la palette avancée"
+                } else if current_ov.is_empty() {
+                    "Personnaliser chaque élément"
+                } else {
+                    "Modifier ({current_ov.len()} personnalisés)"
+                }
+            }
+            if !current_ov.is_empty() {
+                button {
+                    class: "link",
+                    onclick: move |_| {
+                        let empty = palette::PaletteOverrides::new();
+                        palette::save_overrides(&empty);
+                        overrides.set(empty.clone());
+                        apply_now(&look.peek(), &empty);
+                        ctx.notify("Palette réinitialisée.");
+                    },
+                    "Tout réinitialiser"
+                }
+            }
+        }
+        if show_palette() {
+            div { class: "palette-box",
+                for grp in palette::TokenGroup::ALL {
+                    div { class: "palette-group-title", "{grp.label()}" }
+                    div { class: "palette-grid",
+                        for spec in palette::TOKENS.iter().filter(|t| t.group == grp) {
+                            {
+                                let key = spec.key;
+                                let val = resolved.get(key).cloned().unwrap_or_else(|| "#000000".into());
+                                let is_custom = current_ov.contains_key(key);
+                                rsx! {
+                                    div { key: "{key}", class: "palette-item",
+                                        input {
+                                            r#type: "color",
+                                            value: "{val}",
+                                            oninput: move |e| {
+                                                let mut next_ov = overrides.peek().clone();
+                                                next_ov.insert(key.to_string(), e.value().to_ascii_lowercase());
+                                                palette::save_overrides(&next_ov);
+                                                overrides.set(next_ov.clone());
+                                                apply_now(&look.peek(), &next_ov);
+                                            }
+                                        }
+                                        div { class: "palette-item-meta",
+                                            span { "{spec.label}" }
+                                            small { "{val}" }
+                                        }
+                                        if is_custom {
+                                            button {
+                                                class: "palette-reset",
+                                                title: "Réinitialiser",
+                                                onclick: move |_| {
+                                                    let mut next_ov = overrides.peek().clone();
+                                                    next_ov.remove(key);
+                                                    palette::save_overrides(&next_ov);
+                                                    overrides.set(next_ov.clone());
+                                                    apply_now(&look.peek(), &next_ov);
+                                                },
+                                                "↺"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                div { class: "palette-actions",
+                    button {
+                        class: "link",
+                        onclick: move |_| {
+                            json_input.set(palette::export_json(&overrides.peek()));
+                            show_json.set(!show_json());
+                        },
+                        "Exporter / Importer JSON"
+                    }
+                }
+                if show_json() {
+                    textarea {
+                        class: "palette-json",
+                        value: "{json_input}",
+                        oninput: move |e| json_input.set(e.value()),
+                    }
+                    div { class: "palette-actions",
+                        button {
+                            class: "primary",
+                            onclick: move |_| {
+                                match palette::import_json(&json_input()) {
+                                    Ok(parsed) => {
+                                        palette::save_overrides(&parsed);
+                                        overrides.set(parsed.clone());
+                                        apply_now(&look.peek(), &parsed);
+                                        ctx.notify("Palette importée !");
+                                    }
+                                    Err(err) => ctx.notify(err),
+                                }
+                            },
+                            "Appliquer ce JSON"
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -314,6 +531,8 @@ pub fn SoundSettings() -> Element {
     // What the preview button is playing: "ring:<id>" or empty.
     let mut previewing = use_signal(String::new);
     let mut picking = use_signal(|| false);
+    let mut custom_list = use_signal(ringtone::list_ringtones);
+    let mut mp3_busy = use_signal(|| false);
 
     use_hook(move || {
         let (callback, mut ends) = crate::channel();
@@ -324,7 +543,10 @@ pub fn SoundSettings() -> Element {
             }
         });
     });
-    use_drop(js::sound_stop);
+    use_drop(|| {
+        js::sound_stop();
+        ringtone::stop_custom_ringtone();
+    });
 
     let mut save = move |change: Box<dyn FnOnce(&mut Sounds)>| {
         let mut next = sounds.peek().clone();
@@ -335,8 +557,38 @@ pub fn SoundSettings() -> Element {
         sounds.set(next);
     };
     let mut preview = move |kind: String| {
+        ringtone::stop_custom_ringtone();
         let playing = js::sound_preview(&kind);
         previewing.set(if playing { kind } else { String::new() });
+    };
+    let import_mp3 = move |e: FormEvent| {
+        let _ = e;
+        if mp3_busy() {
+            return;
+        }
+        let Some(win) = web_sys::window() else { return };
+        let Some(doc) = win.document() else { return };
+        let Some(el) = doc.get_element_by_id("custom-mp3-file") else { return };
+        let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>() else { return };
+        let Some(files) = input.files() else { return };
+        let Some(file) = files.get(0) else { return };
+        input.set_value("");
+        mp3_busy.set(true);
+        spawn(async move {
+            match ringtone::import_mp3(file).await {
+                Ok(entry) => {
+                    let id = entry.id.clone();
+                    custom_list.set(ringtone::list_ringtones());
+                    save(Box::new(move |s| {
+                        s.ring = "custom".into();
+                        s.custom_ring_id = id;
+                    }));
+                    ctx.notify("Sonnerie MP3 importée et activée !");
+                }
+                Err(err) => ctx.notify(err),
+            }
+            mp3_busy.set(false);
+        });
     };
     let current = sounds();
     let track = current.track.clone();
@@ -388,6 +640,92 @@ pub fn SoundSettings() -> Element {
                     button { class: "link", onclick: move |_| picking.set(true), "Changer de morceau" }
                 }
                 div { class: "hint", "Si « {t.title} » ne peut pas être lu, la sonnerie classique prend le relais." }
+            }
+        }
+        div { class: "setting-label", "Sonneries personnalisées (.mp3)" }
+        div { class: "custom-asset-row",
+            span { class: "asset-name", "Importer un fichier .mp3 depuis votre appareil" }
+            label { class: "upload-btn",
+                input {
+                    id: "custom-mp3-file",
+                    r#type: "file",
+                    accept: ".mp3,audio/mpeg",
+                    disabled: mp3_busy(),
+                    onchange: import_mp3,
+                }
+                if mp3_busy() { "Importation…" } else { "Importer .mp3" }
+            }
+        }
+        if !custom_list().is_empty() {
+            div { class: "tones",
+                for item in custom_list() {
+                    {
+                        let rid = item.id.clone();
+                        let rid_pick = rid.clone();
+                        let rid_play = rid.clone();
+                        let rid_del = rid.clone();
+                        let pkey = format!("custom:{rid}");
+                        let is_sel = current.ring == "custom" && current.custom_ring_id == rid;
+                        let is_playing = previewing() == pkey;
+                        let start_sec = current.start;
+                        rsx! {
+                            div { key: "{rid}", class: crate::ui::pick(is_sel, "tone on", "tone"),
+                                button {
+                                    class: "tone-pick",
+                                    onclick: move |_| {
+                                        let id = rid_pick.clone();
+                                        save(Box::new(move |s| {
+                                            s.ring = "custom".into();
+                                            s.custom_ring_id = id;
+                                        }));
+                                    },
+                                    span { class: "radio" }
+                                    span { class: "tone-song",
+                                        "{item.name}"
+                                        small { "{item.size / 1024} Ko · MP3" }
+                                    }
+                                }
+                                button {
+                                    class: "icon tone-play",
+                                    title: "Écouter",
+                                    onclick: move |_| {
+                                        js::sound_stop();
+                                        if is_playing {
+                                            ringtone::stop_custom_ringtone();
+                                            previewing.set(String::new());
+                                        } else {
+                                            previewing.set(pkey.clone());
+                                            let id = rid_play.clone();
+                                            spawn(async move {
+                                                let _ = ringtone::play_custom_ringtone(&id, false, start_sec).await;
+                                            });
+                                        }
+                                    },
+                                    Icon { name: crate::ui::pick(is_playing, "stop", "play") }
+                                }
+                                button {
+                                    class: "icon tone-play",
+                                    title: "Supprimer",
+                                    onclick: move |_| {
+                                        let id = rid_del.clone();
+                                        spawn(async move {
+                                            if sounds.peek().custom_ring_id == id {
+                                                ringtone::stop_custom_ringtone();
+                                                save(Box::new(|s| {
+                                                    s.ring = "classic".into();
+                                                    s.custom_ring_id.clear();
+                                                }));
+                                            }
+                                            ringtone::delete_ringtone(&id).await;
+                                            custom_list.set(ringtone::list_ringtones());
+                                        });
+                                    },
+                                    Icon { name: "trash" }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         button { class: "switch-row", role: "switch", aria_checked: "{current.msg}",

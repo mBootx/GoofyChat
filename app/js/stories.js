@@ -135,11 +135,7 @@ export async function storyShoot() {
   canvas.width = w;
   canvas.height = h;
   const g = canvas.getContext("2d");
-  if (facing === "user") {
-    // Keep what the user saw: the front camera preview is mirrored.
-    g.translate(w, 0);
-    g.scale(-1, 1);
-  }
+  // Do not mirror the saved photo so text and faces remain un-reversed.
   g.drawImage(preview, 0, 0, w, h);
   return setPending(await toJpeg(canvas), "story.jpg", false);
 }

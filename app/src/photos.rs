@@ -109,6 +109,18 @@ fn AttachMenu(id: i64, panel: Signal<Option<Panel>>) -> Element {
                     }
                     Icon { name: "chevron" }
                 }
+                button { class: "attach-option",
+                    onclick: move |_| {
+                        panel.set(None);
+                        js::pick_file("temp-file");
+                    },
+                    div { class: "attach-icon", Icon { name: "download" } }
+                    div { class: "attach-text",
+                        b { "Gros fichier (jusqu'à 1 Go · 24 h)" }
+                        span { "Tout type de fichier, supprimé automatiquement après 24 h" }
+                    }
+                    Icon { name: "chevron" }
+                }
                 button { class: "attach-option", onclick: move |_| panel.set(Some(Panel::Photos)),
                     div { class: "attach-icon photos", Icon { name: "image" } }
                     div { class: "attach-text",

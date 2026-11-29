@@ -3,26 +3,147 @@
 
 use crate::{
     account::{announce, conversations_of},
-    auth::{user_by_id, Auth, UserRow, USER_COLS},
-    error::{bad, Error, Result},
+    auth::{now_ms, user_by_id, Auth, UserRow, USER_COLS},
+    error::{bad, not_found, Error, Result},
     friends, imaging, media, music, presence,
     state::AppState,
+    stickers,
 };
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Multipart, Path, Query, State},
     http::StatusCode,
     Json,
 };
 use proto::*;
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::time::Duration;
 
-/// Trimmed, with Windows line ends folded; at most 190 characters and 6 lines.
+/// Copies public summary cosmetics from `profile_custom` JSON onto `User`.
+pub fn hydrate_user_cosmetics(user: &mut User, custom_json: &str) {
+    if custom_json.trim().is_empty() || custom_json == "{}" {
+        if user.avatar_shape.is_empty() {
+            user.avatar_shape = "circle".into();
+        }
+        return;
+    }
+    if let Ok(custom) = serde_json::from_str::<ProfileCustom>(custom_json) {
+        user.name_effect = custom.name_effect;
+        user.name_color_2 = custom.name_color_2;
+        user.avatar_frame = custom.avatar_frame;
+        user.avatar_frame_color = custom.avatar_frame_color;
+        user.avatar_shape = if custom.avatar_shape.is_empty() {
+            "circle".into()
+        } else {
+            custom.avatar_shape
+        };
+        user.status_emoji = custom.status_emoji;
+    }
+}
+
+/// Trimmed, with Windows line ends folded; at most 300 characters and 8 lines.
 pub fn normalize_bio(input: &str) -> Option<String> {
     let bio = input.replace("\r\n", "\n").replace('\r', "\n");
     let bio = bio.trim().to_string();
     let ok = bio.chars().count() <= limits::BIO_CHARS && bio.split('\n').count() <= limits::BIO_LINES;
     ok.then_some(bio)
+}
+
+pub fn detect_font_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    if bytes.starts_with(&[0x00, 0x01, 0x00, 0x00]) || bytes.starts_with(b"true") {
+        Some("font/ttf")
+    } else if bytes.starts_with(b"OTTO") {
+        Some("font/otf")
+    } else if bytes.starts_with(b"wOF2") {
+        Some("font/woff2")
+    } else {
+        None
+    }
+}
+
+pub fn looks_like_mp3(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    if bytes.starts_with(b"ID3") {
+        return true;
+    }
+    bytes
+        .windows(2)
+        .take(4096)
+        .any(|w| w[0] == 0xFF && (w[1] & 0xE0) == 0xE0)
+}
+
+async fn read_limited_part(mut multipart: Multipart, max: usize) -> Result<(String, Vec<u8>)> {
+    let mut field = multipart
+        .next_field()
+        .await
+        .map_err(|_| bad("Envoi invalide."))?
+        .ok_or_else(|| bad("Fichier manquant."))?;
+    let name: String = field.file_name().unwrap_or("fichier").chars().take(120).collect();
+    let mut buf = Vec::new();
+    while let Some(chunk) = field.chunk().await.map_err(|_| bad("Envoi interrompu."))? {
+        if buf.len() + chunk.len() > max {
+            return Err(media::too_large("Fichier trop volumineux."));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    if buf.is_empty() {
+        return Err(bad("Fichier vide."));
+    }
+    Ok((name, buf))
+}
+
+pub async fn upload_font(
+    State(state): State<AppState>,
+    Auth(user): Auth,
+    multipart: Multipart,
+) -> Result<Json<Media>> {
+    if !state.allow(user.id.to_string(), "upload-font", 20, Duration::from_secs(3600)) {
+        return Err(Error(StatusCode::TOO_MANY_REQUESTS, "Trop d'envois, patientez.".into()));
+    }
+    let (name, bytes) = read_limited_part(multipart, limits::FONT_BYTES as usize).await?;
+    let mime = detect_font_mime(&bytes)
+        .ok_or_else(|| bad("Format de police invalide (.ttf, .otf ou .woff2 requis)."))?;
+    let rem = media::remaining(&state, user.id).await?;
+    if bytes.len() as u64 > rem {
+        return Err(media::too_large("Espace de stockage épuisé."));
+    }
+    let id = media::store(&state, user.id, mime, &name, &bytes).await?;
+    Ok(Json(Media {
+        id,
+        mime: mime.into(),
+        name,
+        size: bytes.len() as i64,
+    }))
+}
+
+pub async fn upload_anthem_audio(
+    State(state): State<AppState>,
+    Auth(user): Auth,
+    multipart: Multipart,
+) -> Result<Json<Media>> {
+    if !state.allow(user.id.to_string(), "upload-anthem", 20, Duration::from_secs(3600)) {
+        return Err(Error(StatusCode::TOO_MANY_REQUESTS, "Trop d'envois, patientez.".into()));
+    }
+    let (name, bytes) = read_limited_part(multipart, limits::ANTHEM_BYTES as usize).await?;
+    if !looks_like_mp3(&bytes) {
+        return Err(bad("Fichier audio MP3 invalide."));
+    }
+    let rem = media::remaining(&state, user.id).await?;
+    if bytes.len() as u64 > rem {
+        return Err(media::too_large("Espace de stockage épuisé."));
+    }
+    let id = media::store(&state, user.id, "audio/mpeg", &name, &bytes).await?;
+    Ok(Json(Media {
+        id,
+        mime: "audio/mpeg".into(),
+        name,
+        size: bytes.len() as i64,
+    }))
 }
 
 /// Mime and size of a media row owned by `user`.
@@ -85,7 +206,7 @@ pub async fn update_profile(
         return Err(bad("Nom affiché : 1 à 40 caractères."));
     }
     let bio = match &input.bio {
-        Some(b) => Some(normalize_bio(b).ok_or_else(|| bad("Bio : 190 caractères et 6 lignes au plus."))?),
+        Some(b) => Some(normalize_bio(b).ok_or_else(|| bad("Bio : 300 caractères et 8 lignes au plus."))?),
         None => None,
     };
     if input.name_font.as_deref().is_some_and(|f| !valid_font(f)) {
@@ -95,12 +216,51 @@ pub async fn update_profile(
     if name_color.as_deref().is_some_and(|c| !valid_name_color(c)) {
         return Err(bad("Couleur inconnue."));
     }
+    let mut custom_json: Option<String> = None;
+    let mut custom_media: Vec<(String, &'static str)> = Vec::new();
+    if let Some(mut custom) = input.custom {
+        custom.validate().map_err(bad)?;
+        match &mut custom.anthem {
+            Some(ProfileAnthem::Track { track, .. }) => {
+                *track = music::lookup(&state, user.id, &track.id).await?;
+            }
+            Some(ProfileAnthem::Audio { media_id, .. }) => {
+                let (mime, _): (String, i64) = owned(&state, user.id, media_id)
+                    .await?
+                    .ok_or_else(|| bad("Audio d'hymne introuvable."))?;
+                if !mime.starts_with("audio/") {
+                    return Err(bad("Fichier audio requis pour l'hymne."));
+                }
+                custom_media.push((media_id.clone(), "anthem"));
+            }
+            None => {}
+        }
+        for s in &custom.stickers {
+            let in_lib: Option<(i64,)> = sqlx::query_as(
+                "SELECT 1 FROM stickers WHERE owner_id = ? AND media_id = ?
+                 UNION ALL
+                 SELECT 1 FROM profile_media WHERE user_id = ? AND media_id = ? AND kind = 'sticker'
+                 LIMIT 1",
+            )
+            .bind(user.id)
+            .bind(&s.media_id)
+            .bind(user.id)
+            .bind(&s.media_id)
+            .fetch_optional(&state.db)
+            .await?;
+            if in_lib.is_none() {
+                return Err(bad("Sticker introuvable dans votre bibliothèque."));
+            }
+            custom_media.push((s.media_id.clone(), "sticker"));
+        }
+        custom_json = Some(serde_json::to_string(&custom).map_err(|_| bad("Personnalisation invalide."))?);
+    }
     if !state.allow(user.id.to_string(), "profile", 20, Duration::from_secs(3600)) {
         return Err(Error(StatusCode::TOO_MANY_REQUESTS, "Trop de changements, patientez.".into()));
     }
 
-    let (old_still, old_banner): (Option<String>, Option<String>) =
-        sqlx::query_as("SELECT avatar_still, banner FROM users WHERE id = ?")
+    let (old_still, old_banner, old_font_media): (Option<String>, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT avatar_still, banner, name_font_media FROM users WHERE id = ?")
             .bind(user.id)
             .fetch_one(&state.db)
             .await?;
@@ -122,26 +282,78 @@ pub async fn update_profile(
         check_banner(&state, user.id, &id).await?;
         banner = Some(id);
     }
+    let mut font_media = old_font_media.clone();
+    if input.remove_name_font_media {
+        font_media = None;
+    } else if let Some(id) = input.name_font_media.filter(|id| old_font_media.as_ref() != Some(id)) {
+        let (mime, size) = owned(&state, user.id, &id)
+            .await?
+            .ok_or_else(|| bad("Police personnalisée introuvable."))?;
+        if !matches!(mime.as_str(), "font/ttf" | "font/otf" | "font/woff2") || size > limits::FONT_BYTES {
+            return Err(bad("Fichier de police invalide."));
+        }
+        font_media = Some(id);
+    }
 
+    let mut old_custom_media: Vec<String> = Vec::new();
+    let mut tx = state.db.begin().await?;
     sqlx::query(
-        "UPDATE users SET display_name = ?, avatar = ?, avatar_still = ?, banner = ?,
-           bio = COALESCE(?, bio), name_font = COALESCE(?, name_font), name_color = COALESCE(?, name_color)
+        "UPDATE users SET display_name = ?, avatar = ?, avatar_still = ?, banner = ?, name_font_media = ?,
+           bio = COALESCE(?, bio), name_font = COALESCE(?, name_font), name_color = COALESCE(?, name_color),
+           profile_custom = COALESCE(?, profile_custom)
          WHERE id = ?",
     )
     .bind(&display_name)
     .bind(&avatar)
     .bind(&still)
     .bind(&banner)
+    .bind(&font_media)
     .bind(&bio)
     .bind(&input.name_font)
     .bind(&name_color)
+    .bind(&custom_json)
     .bind(user.id)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
-    for (old, new) in [(old_avatar, &avatar), (old_still, &still), (old_banner, &banner)] {
+
+    if custom_json.is_some() {
+        let prev: Vec<(String,)> = sqlx::query_as("SELECT media_id FROM profile_media WHERE user_id = ?")
+            .bind(user.id)
+            .fetch_all(&mut *tx)
+            .await?;
+        let keep: HashSet<&str> = custom_media.iter().map(|(id, _)| id.as_str()).collect();
+        for (id,) in prev {
+            if !keep.contains(id.as_str()) {
+                old_custom_media.push(id);
+            }
+        }
+        sqlx::query("DELETE FROM profile_media WHERE user_id = ?")
+            .bind(user.id)
+            .execute(&mut *tx)
+            .await?;
+        for (media_id, kind) in custom_media {
+            sqlx::query("INSERT OR IGNORE INTO profile_media (user_id, media_id, kind) VALUES (?, ?, ?)")
+                .bind(user.id)
+                .bind(media_id)
+                .bind(kind)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await?;
+
+    for (old, new) in [
+        (old_avatar, &avatar),
+        (old_still, &still),
+        (old_banner, &banner),
+        (old_font_media, &font_media),
+    ] {
         if let Some(old) = old.filter(|old| new.as_ref() != Some(old)) {
             media::discard(&state, &old).await?;
         }
+    }
+    for old in old_custom_media {
+        media::discard(&state, &old).await?;
     }
     let user = user_by_id(&state, user.id).await?.ok_or_else(crate::error::unauthorized)?;
     let audience = music::audience(&state, user.id).await?;
@@ -163,11 +375,15 @@ pub async fn profile(
         return Err(no_user());
     }
     let user = user_by_id(&state, id).await?.ok_or_else(no_user)?;
-    let (bio, banner, joined_at): (String, Option<String>, i64) =
-        sqlx::query_as("SELECT bio, banner, created_at FROM users WHERE id = ?")
+    let (bio, banner, joined_at, custom_json): (String, Option<String>, i64, String) =
+        sqlx::query_as("SELECT bio, banner, created_at, profile_custom FROM users WHERE id = ?")
             .bind(id)
             .fetch_one(&state.db)
             .await?;
+    let mut custom: ProfileCustom = serde_json::from_str(&custom_json).unwrap_or_default();
+    if let Some(ProfileAnthem::Track { track, .. }) = &mut custom.anthem {
+        track.key = music::track_key(&state, &track.id);
+    }
     let relation = friends::relation(&state, me.id, id).await?;
     let friends_since = match relation {
         Relation::Friend => friends::friends_since(&state, me.id, id).await?,
@@ -183,6 +399,7 @@ pub async fn profile(
         joined_at,
         online,
         direct_id: friends::direct_id(&state, me.id, id).await?,
+        custom,
     }))
 }
 
@@ -261,4 +478,140 @@ pub async fn search_users(
     .fetch_all(&state.db)
     .await?;
     Ok(Json(rows.into_iter().map(Into::into).collect()))
+}
+
+// ---- 0.6.0: profile guestbook / wall ----
+
+#[derive(sqlx::FromRow)]
+struct GuestbookRow {
+    id: i64,
+    profile_user_id: i64,
+    body: String,
+    sticker_media: Option<String>,
+    created_at: i64,
+    #[sqlx(flatten)]
+    author: UserRow,
+}
+
+impl From<GuestbookRow> for GuestbookEntry {
+    fn from(r: GuestbookRow) -> Self {
+        GuestbookEntry {
+            id: r.id,
+            profile_user_id: r.profile_user_id,
+            author: r.author.into(),
+            body: r.body,
+            sticker_media: r.sticker_media,
+            created_at: r.created_at,
+        }
+    }
+}
+
+pub async fn guestbook_list(
+    State(state): State<AppState>,
+    Auth(me): Auth,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<GuestbookEntry>>> {
+    if !friends::visible(&state, me.id, id).await? {
+        return Err(no_user());
+    }
+    let rows: Vec<GuestbookRow> = sqlx::query_as(&format!(
+        "SELECT g.id, g.profile_user_id, g.body, g.sticker_media, g.created_at, {USER_COLS}
+         FROM profile_guestbook g
+         JOIN users u ON u.id = g.author_id
+         WHERE g.profile_user_id = ?
+         ORDER BY g.id DESC LIMIT 50"
+    ))
+    .bind(id)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(rows.into_iter().map(Into::into).collect()))
+}
+
+pub async fn guestbook_post(
+    State(state): State<AppState>,
+    Auth(me): Auth,
+    Path(id): Path<i64>,
+    Json(input): Json<NewGuestbookEntry>,
+) -> Result<Json<GuestbookEntry>> {
+    if !friends::visible(&state, me.id, id).await? {
+        return Err(no_user());
+    }
+    let rel = friends::relation(&state, me.id, id).await?;
+    if !matches!(rel, Relation::Me | Relation::Friend) {
+        return Err(Error(StatusCode::FORBIDDEN, "Réservé aux amis.".into()));
+    }
+    let (custom_json,): (String,) = sqlx::query_as("SELECT profile_custom FROM users WHERE id = ?")
+        .bind(id)
+        .fetch_one(&state.db)
+        .await?;
+    let custom: ProfileCustom = serde_json::from_str(&custom_json).unwrap_or_default();
+    if !custom.guestbook_enabled && id != me.id {
+        return Err(Error(StatusCode::FORBIDDEN, "Ce livre d'or est désactivé.".into()));
+    }
+    let body = input.body.replace("\r\n", "\n").replace('\r', "\n").trim().to_string();
+    if body.is_empty() && input.sticker_id.is_none() {
+        return Err(bad("Message vide."));
+    }
+    if body.chars().count() > limits::GUESTBOOK_CHARS {
+        return Err(bad("Message trop long (200 caractères max)."));
+    }
+    if !state.allow(me.id.to_string(), "guestbook", 20, Duration::from_secs(3600)) {
+        return Err(Error(StatusCode::TOO_MANY_REQUESTS, "Trop de messages sur les murs, patientez.".into()));
+    }
+    let sticker_media = match input.sticker_id {
+        Some(sid) => Some(
+            stickers::own_sticker(&state, me.id, sid)
+                .await?
+                .ok_or_else(|| bad("Sticker introuvable."))?
+                .id,
+        ),
+        None => None,
+    };
+    let created_at = now_ms();
+    let entry_id = sqlx::query(
+        "INSERT INTO profile_guestbook (profile_user_id, author_id, body, sticker_media, created_at)
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(id)
+    .bind(me.id)
+    .bind(&body)
+    .bind(&sticker_media)
+    .bind(created_at)
+    .execute(&state.db)
+    .await?
+    .last_insert_rowid();
+    Ok(Json(GuestbookEntry {
+        id: entry_id,
+        profile_user_id: id,
+        author: me,
+        body,
+        sticker_media,
+        created_at,
+    }))
+}
+
+pub async fn guestbook_delete(
+    State(state): State<AppState>,
+    Auth(me): Auth,
+    Path((profile_id, entry_id)): Path<(i64, i64)>,
+) -> Result<StatusCode> {
+    let row: Option<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT author_id, sticker_media FROM profile_guestbook WHERE id = ? AND profile_user_id = ?",
+    )
+    .bind(entry_id)
+    .bind(profile_id)
+    .fetch_optional(&state.db)
+    .await?;
+    let (author_id, sticker_media) = row.ok_or_else(not_found)?;
+    if me.id != profile_id && me.id != author_id {
+        return Err(Error(StatusCode::FORBIDDEN, "Suppression refusée.".into()));
+    }
+    sqlx::query("DELETE FROM profile_guestbook WHERE id = ?")
+        .bind(entry_id)
+        .execute(&state.db)
+        .await?;
+    if let Some(media_id) = sticker_media {
+        media::discard(&state, &media_id).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
 }

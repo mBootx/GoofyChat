@@ -30,6 +30,7 @@ async fn app_state_with(invite_code: &str, fake: &str, worker_token: &str) -> st
         max_upload: 1000,
         user_quota: 1500,
         total_quota: 1_000_000,
+        temp_quota: 5_000_000,
         turn_host: "turn.test".into(),
         turn_secret: "secret".into(),
         invite_code: invite_code.into(),
@@ -410,9 +411,9 @@ async fn profile_fields_and_banner() {
     let mut bob_events = listen(&state, bob_id);
     let put = |body: Value| call(&app, "PUT", "/api/me", &alice, body);
 
-    let long = "é".repeat(191);
-    assert_eq!(put(json!({"display_name": "A", "bio": long})).await.1["error"], "Bio : 190 caractères et 6 lignes au plus.");
-    assert_eq!(put(json!({"display_name": "A", "bio": "1\n2\n3\n4\n5\n6\n7"})).await.0, StatusCode::BAD_REQUEST);
+    let long = "é".repeat(proto::limits::BIO_CHARS + 1);
+    assert_eq!(put(json!({"display_name": "A", "bio": long})).await.1["error"], "Bio : 300 caractères et 8 lignes au plus.");
+    assert_eq!(put(json!({"display_name": "A", "bio": "1\n2\n3\n4\n5\n6\n7\n8\n9"})).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(put(json!({"display_name": "A", "name_font": "comic"})).await.1["error"], "Police inconnue.");
     assert_eq!(put(json!({"display_name": "A", "name_color": "red"})).await.1["error"], "Couleur inconnue.");
     assert_eq!(put(json!({"display_name": "A", "name_color": "#12345"})).await.0, StatusCode::BAD_REQUEST);
@@ -926,7 +927,7 @@ async fn stories_lifecycle_and_worker_api() {
     let app = api::router(state.clone());
     let worker = api::internal_router(state.clone());
     let (alice, alice_id) = account(&app, "alice").await;
-    let (bob, _bob_id) = account(&app, "bob").await;
+    let (bob, bob_id) = account(&app, "bob").await;
     let (eve, _) = account(&app, "eve").await;
     befriend(&app, &alice, alice_id, &bob, "bob").await;
 
@@ -1503,4 +1504,193 @@ async fn songs_and_layers_on_media_stories_and_notes() {
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["note"]["track"], "Song — Artist");
     assert_eq!(notes_of(&app, &bob).await[0]["note"]["track"]["key"], json!(crate::music::track_key(&state, "s1")));
+}
+
+async fn upload_to(app: &Router, path: &str, token: &str, filename: &str, mime: &str, data: &[u8]) -> (StatusCode, Value) {
+    let mut body = format!(
+        "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(data);
+    body.extend_from_slice(b"\r\n--B--\r\n");
+    let request = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "multipart/form-data; boundary=B")
+        .body(Body::from(body))
+        .unwrap();
+    let (status, bytes) = send(app, request).await;
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn temp_files_chunked_upload_expiry_and_quota_isolation() {
+    let state = app_state("", "").await; // user_quota = 1500 bytes, temp_quota = 5_000_000 bytes
+    let app = api::router(state.clone());
+    let (alice, alice_id) = account(&app, "alice").await;
+    let (bob, bob_id) = account(&app, "bob").await;
+    befriend(&app, &alice, alice_id, &bob, "bob").await;
+    let chat = direct(&app, &alice, bob_id).await.1["id"].clone();
+
+    // 3000-byte temp file exceeds alice's 1500-byte user_quota, proving temp files do NOT use user media quota.
+    let payload: Vec<u8> = (0..3000).map(|i| (i % 251) as u8).collect();
+    let (status, init) = call(
+        &app,
+        "POST",
+        "/api/temp-files/init",
+        &alice,
+        json!({"name": "big-archive.zip", "mime": "application/zip", "size": payload.len()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{init}");
+    let tf_id = init["id"].as_str().unwrap().to_string();
+
+    // Bad offset rejected; valid 2 chunks accepted.
+    let bad_chunk = Request::builder()
+        .method("POST")
+        .uri(format!("/api/temp-files/{tf_id}/chunk?offset=10"))
+        .header("authorization", format!("Bearer {alice}"))
+        .body(Body::from(payload[..1000].to_vec()))
+        .unwrap();
+    assert_eq!(send(&app, bad_chunk).await.0, StatusCode::BAD_REQUEST);
+
+    for (offset, slice) in [(0, &payload[..1500]), (1500, &payload[1500..])] {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/temp-files/{tf_id}/chunk?offset={offset}"))
+            .header("authorization", format!("Bearer {alice}"))
+            .body(Body::from(slice.to_vec()))
+            .unwrap();
+        let (st, res) = send(&app, req).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&res));
+    }
+
+    let (status, finished) = call(&app, "POST", &format!("/api/temp-files/{tf_id}/finish"), &alice, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{finished}");
+    assert_eq!(finished["size"], 3000);
+    assert_eq!(finished["expired"], false);
+
+    // Normal media quota is still untouched (1500 bytes remaining).
+    assert_eq!(crate::media::remaining(&state, alice_id).await.unwrap(), 1500);
+
+    // Attach to a message and download.
+    let (status, sent) = say(&app, &alice, &chat, json!({"body": "", "temp_file_id": tf_id})).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!(sent["temp_file"]["name"], "big-archive.zip");
+    let dl = Request::builder().uri(format!("/api/temp-files/{tf_id}")).body(Body::empty()).unwrap();
+    let (dl_status, dl_bytes) = send(&app, dl).await;
+    assert_eq!(dl_status, StatusCode::OK);
+    assert_eq!(dl_bytes, payload);
+
+    // Simulate 24h expiry and run cleanup: file is deleted, download 404s, history preserves filename + expired=true.
+    sqlx::query("UPDATE temp_files SET expires_at = 1 WHERE id = ?")
+        .bind(&tf_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    crate::temp_files::cleanup(&state).await.unwrap();
+    let dl_after = Request::builder().uri(format!("/api/temp-files/{tf_id}")).body(Body::empty()).unwrap();
+    assert_eq!(send(&app, dl_after).await.0, StatusCode::NOT_FOUND);
+    assert!(!state.config.data_dir.join("temp_files").join(&tf_id).exists());
+    let hist = history(&app, &bob, &chat).await;
+    assert_eq!(hist[0]["temp_file"]["name"], "big-archive.zip");
+    assert_eq!(hist[0]["temp_file"]["size"], 3000);
+    assert_eq!(hist[0]["temp_file"]["expired"], true);
+}
+
+#[tokio::test]
+async fn custom_font_profile_customization_and_guestbook() {
+    let state = roomy_state(&fake_services().await).await;
+    let app = api::router(state.clone());
+    let (alice, alice_id) = account(&app, "alice").await;
+    let (bob, _bob_id) = account(&app, "bob").await;
+    let (eve, _) = account(&app, "eve").await;
+    befriend(&app, &alice, alice_id, &bob, "bob").await;
+
+    // Custom .ttf font upload: invalid rejected, valid TTF accepted & protected by media::in_use.
+    assert_eq!(upload_to(&app, "/api/me/font", &alice, "bad.ttf", "font/ttf", b"nope").await.0, StatusCode::BAD_REQUEST);
+    let ttf_bytes = b"\x00\x01\x00\x00dummy-ttf-data";
+    let (st, font_media) = upload_to(&app, "/api/me/font", &alice, "cool.ttf", "font/ttf", ttf_bytes).await;
+    assert_eq!(st, StatusCode::OK, "{font_media}");
+    let font_id = font_media["id"].as_str().unwrap().to_string();
+
+    // Custom anthem .mp3 upload & sticker for scrapbook.
+    assert_eq!(upload_to(&app, "/api/me/anthem-audio", &alice, "bad.mp3", "audio/mpeg", b"notmp3").await.0, StatusCode::BAD_REQUEST);
+    let (st, anthem_media) = upload_to(&app, "/api/me/anthem-audio", &alice, "song.mp3", "audio/mpeg", b"ID3\x03\x00test").await;
+    assert_eq!(st, StatusCode::OK, "{anthem_media}");
+    let anthem_id = anthem_media["id"].as_str().unwrap().to_string();
+    let (_, sticker_media) = upload(&app, &alice, "image/png", &png(16, 16)).await;
+    assert_eq!(add_sticker(&app, &alice, &sticker_media["id"]).await.0, StatusCode::OK);
+
+    // Reject javascript: link or invalid hex in ProfileCustom.
+    let bad_custom = json!({
+        "display_name": "Alice",
+        "custom": { "links": [{ "label": "X", "url": "javascript:alert(1)" }] }
+    });
+    assert_eq!(call(&app, "PUT", "/api/me", &alice, bad_custom).await.0, StatusCode::BAD_REQUEST);
+
+    // Full 10-feature ProfileCustom round-trip.
+    let good_profile = json!({
+        "display_name": "Alice",
+        "bio": "**Hello** *world* https://example.com",
+        "name_color": "#6c4cf1",
+        "name_font_media": font_id,
+        "custom": {
+            "card_bg": "#111122",
+            "card_bg_2": "#221133",
+            "card_bg_3": "#112233",
+            "card_angle": 120,
+            "card_surface": "#1c1c2e",
+            "card_text": "#f5f5fa",
+            "card_accent": "#ec4899",
+            "banner_tint": true,
+            "name_effect": "neon",
+            "name_color_2": "#ec4899",
+            "avatar_frame": "neon-spin",
+            "avatar_frame_color": "#00f0ff",
+            "avatar_shape": "hexagon",
+            "particles": "sakura",
+            "particles_color": "#f9a8d4",
+            "card_style": "glass",
+            "banner_effect": "scanlines",
+            "anthem": { "kind": "audio", "media_id": anthem_id, "title": "My Jam", "artist": "Alice", "start": 0 },
+            "anthem_autoplay": true,
+            "stickers": [{ "media_id": sticker_media["id"], "x": 0.5, "y": 0.5, "scale": 1.2, "rotation": -10.0 }],
+            "status_emoji": "🌸",
+            "status_text": "Coding in Rust",
+            "pronouns": "elle",
+            "badges": [{ "icon": "⚡", "label": "Rustacean", "color": "#f59e0b" }],
+            "links": [{ "label": "GitHub", "url": "https://github.com/alice" }],
+            "guestbook_enabled": true
+        }
+    });
+    let (st, updated_user) = call(&app, "PUT", "/api/me", &alice, good_profile).await;
+    assert_eq!(st, StatusCode::OK, "{updated_user}");
+    assert_eq!(updated_user["name_font_media"], json!(font_id));
+    assert_eq!(updated_user["name_effect"], "neon");
+    assert_eq!(updated_user["avatar_frame"], "neon-spin");
+    assert_eq!(updated_user["avatar_shape"], "hexagon");
+    assert_eq!(updated_user["status_emoji"], "🌸");
+
+    assert!(crate::media::in_use(&state, &font_id).await.unwrap());
+    assert!(crate::media::in_use(&state, &anthem_id).await.unwrap());
+
+    let (st, prof) = call(&app, "GET", &format!("/api/users/{alice_id}"), &bob, Value::Null).await;
+    assert_eq!(st, StatusCode::OK, "{prof}");
+    assert_eq!(prof["custom"]["card_style"], "glass");
+    assert_eq!(prof["custom"]["particles"], "sakura");
+    assert_eq!(prof["custom"]["badges"][0]["label"], "Rustacean");
+    assert_eq!(prof["custom"]["links"][0]["url"], "https://github.com/alice");
+
+    // Guestbook: friend signs, stranger rejected, unauthorized delete rejected, owner deletes.
+    let gb_url = format!("/api/users/{alice_id}/guestbook");
+    let (st, entry) = call(&app, "POST", &gb_url, &bob, json!({"body": "Super profil !"})).await;
+    assert_eq!(st, StatusCode::OK, "{entry}");
+    assert_eq!(call(&app, "POST", &gb_url, &eve, json!({"body": "Coucou"})).await.0, StatusCode::NOT_FOUND);
+    let entry_id = entry["id"].as_i64().unwrap();
+    let (_, list) = call(&app, "GET", &gb_url, &bob, Value::Null).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(call(&app, "DELETE", &format!("{gb_url}/{entry_id}"), &eve, Value::Null).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(&app, "DELETE", &format!("{gb_url}/{entry_id}"), &alice, Value::Null).await.0, StatusCode::NO_CONTENT);
 }

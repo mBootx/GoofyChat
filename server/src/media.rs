@@ -137,13 +137,17 @@ impl Drop for Unfinished {
 }
 
 /// SQL condition: the media row `{id}` is used by nothing (messages, avatars, avatar
-/// stills, banners, story files and posters, sticker libraries, notes, layers).
+/// stills, banners, custom profile fonts, profile media, guestbook stickers, story files
+/// and posters, sticker libraries, notes, layers).
 fn unused(id: &str) -> String {
     format!(
         "NOT EXISTS (SELECT 1 FROM messages WHERE media_id = {id})
          AND NOT EXISTS (SELECT 1 FROM users WHERE avatar = {id})
          AND NOT EXISTS (SELECT 1 FROM users WHERE avatar_still = {id})
          AND NOT EXISTS (SELECT 1 FROM users WHERE banner = {id})
+         AND NOT EXISTS (SELECT 1 FROM users WHERE name_font_media = {id})
+         AND NOT EXISTS (SELECT 1 FROM profile_media WHERE media_id = {id})
+         AND NOT EXISTS (SELECT 1 FROM profile_guestbook WHERE sticker_media = {id})
          AND NOT EXISTS (SELECT 1 FROM stories WHERE media_id = {id})
          AND NOT EXISTS (SELECT 1 FROM stories WHERE poster_id = {id})
          AND NOT EXISTS (SELECT 1 FROM stickers WHERE media_id = {id})

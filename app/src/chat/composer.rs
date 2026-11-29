@@ -6,13 +6,15 @@ use super::post_message;
 use crate::{
     api, js,
     photos::Panel,
+    temp_files,
     ui::{self, Icon, Name, UserAvatar},
     Ctx, Overlay,
 };
 use dioxus::core::spawn_forever;
 use dioxus::prelude::*;
 use proto::{EditMessage, FriendRequestOutcome, FriendRequestStatus, Message, NewFriendRequest, NewMessage, User};
-use wasm_bindgen::JsValue;
+use std::{cell::Cell, rc::Rc};
+use wasm_bindgen::{JsCast, JsValue};
 
 /// The "@query" being typed at the end of the text: byte index of the "@" and the query in
 /// lower case.
@@ -57,6 +59,8 @@ pub fn Composer(
     let ctx = use_context::<Ctx>();
     let mut last_typing = use_signal(|| 0.0);
     let mut camera = use_signal(|| false);
+    let mut large_prog = use_signal(|| None::<temp_files::UploadProgress>);
+    let mut large_cancel = use_signal(|| None::<Rc<Cell<bool>>>);
     // Enter sends with a real keyboard; on phones it makes a new line.
     let enter = use_hook(super::enter_sends);
     use_hook(move || {
@@ -75,7 +79,7 @@ pub fn Composer(
         let body = draft.peek().trim().to_string();
         let current_edit = editing.peek().clone();
         if let Some(original) = current_edit {
-            if body.is_empty() && original.media.is_none() {
+            if body.is_empty() && original.media.is_none() && original.temp_file.is_none() {
                 ctx.notify("Message vide.");
                 return;
             }
@@ -123,6 +127,64 @@ pub fn Composer(
         // Keeps going if the user leaves the conversation.
         spawn_forever(async move {
             send_media(ctx, id, reply_to, js::upload_from_input("file").await).await;
+            if let Ok(mut busy) = uploading.try_write() {
+                *busy = false;
+            }
+        });
+    };
+
+    let temp_file_chosen = move |_| {
+        let Some(win) = web_sys::window() else { return };
+        let Some(doc) = win.document() else { return };
+        let Some(el) = doc.get_element_by_id("temp-file") else { return };
+        let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>() else { return };
+        let Some(files) = input.files() else { return };
+        let Some(file) = files.get(0) else { return };
+        input.set_value("");
+
+        let fname = file.name();
+        let total = file.size() as u64;
+        let reply_to = replying.peek().as_ref().map(|m| m.id);
+        replying.set(None);
+        uploading.set(true);
+        let cancel_flag = Rc::new(Cell::new(false));
+        large_cancel.set(Some(cancel_flag.clone()));
+        large_prog.set(Some(temp_files::UploadProgress {
+            name: fname.clone(),
+            sent: 0,
+            total,
+        }));
+
+        spawn_forever(async move {
+            let token = ctx.token();
+            let res = temp_files::upload_large_file(&token, file, cancel_flag, |sent, total| {
+                if let Ok(mut p) = large_prog.try_write() {
+                    *p = Some(temp_files::UploadProgress {
+                        name: fname.clone(),
+                        sent,
+                        total,
+                    });
+                }
+            })
+            .await;
+
+            match res {
+                Ok(tf) => {
+                    let message = NewMessage {
+                        temp_file_id: Some(tf.id),
+                        reply_to,
+                        ..Default::default()
+                    };
+                    post_message(ctx, id, message).await;
+                }
+                Err(err) => ctx.notify(err),
+            }
+            if let Ok(mut p) = large_prog.try_write() {
+                *p = None;
+            }
+            if let Ok(mut c) = large_cancel.try_write() {
+                *c = None;
+            }
             if let Ok(mut busy) = uploading.try_write() {
                 *busy = false;
             }
@@ -235,8 +297,40 @@ pub fn Composer(
                 button { class: "icon", title: "Annuler la réponse", onclick: move |_| replying.set(None), Icon { name: "hangup" } }
             }
         }
+        if let Some(prog) = large_prog() {
+            {
+                let pct = if prog.total > 0 {
+                    ((prog.sent as f64 / prog.total as f64) * 100.0).round() as u32
+                } else {
+                    0
+                };
+                let sent_str = temp_files::format_size(prog.sent as i64);
+                let total_str = temp_files::format_size(prog.total as i64);
+                rsx! {
+                    div { class: "temp-upload-bar",
+                        div { class: "temp-upload-info",
+                            b { "{prog.name}" }
+                            span { "{sent_str} / {total_str} ({pct}%)" }
+                            div { class: "temp-upload-track",
+                                div { class: "temp-upload-fill", style: "width: {pct}%" }
+                            }
+                        }
+                        button {
+                            class: "link",
+                            onclick: move |_| {
+                                if let Some(flag) = large_cancel.peek().as_ref() {
+                                    flag.set(true);
+                                }
+                            },
+                            "Annuler"
+                        }
+                    }
+                }
+            }
+        }
         div { class: "composer",
             input { id: "file", class: "hidden", r#type: "file", accept: "image/*,video/*,audio/*", onchange: file_chosen }
+            input { id: "temp-file", class: "hidden", r#type: "file", onchange: temp_file_chosen }
             if !is_editing {
                 button { class: "icon", title: "Joindre", disabled: uploading() || recording(),
                     onclick: move |_| panel.set(Some(Panel::Attach)),

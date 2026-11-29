@@ -112,9 +112,9 @@ mod tests {
 pub mod limits {
     pub const MB: i64 = 1024 * 1024;
     /// Characters of a profile bio.
-    pub const BIO_CHARS: usize = 190;
+    pub const BIO_CHARS: usize = 300;
     /// Lines of a profile bio.
-    pub const BIO_LINES: usize = 6;
+    pub const BIO_LINES: usize = 8;
     /// Profile photo, still or animated (GIF, WebP).
     pub const AVATAR_BYTES: i64 = 8 * MB;
     /// Width and height of an avatar or banner image.
@@ -155,6 +155,17 @@ pub mod limits {
     pub const LAYERS: usize = 20;
     /// Characters of one text layer.
     pub const LAYER_TEXT_CHARS: usize = 200;
+
+    // ---- 0.6.0: profile customization, custom fonts, anthems, temp files ----
+    pub const FONT_BYTES: i64 = 5 * MB;
+    pub const ANTHEM_BYTES: i64 = 10 * MB;
+    pub const PROFILE_STICKERS: usize = 12;
+    pub const PROFILE_BADGES: usize = 5;
+    pub const PROFILE_LINKS: usize = 6;
+    pub const GUESTBOOK_CHARS: usize = 200;
+    pub const TEMP_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+    pub const TEMP_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+    pub const TEMP_FILE_TTL_MS: i64 = 24 * 3600 * 1000;
 }
 
 // ---- 0.5.0: layers (text and stickers over a photo or video) ----
@@ -325,6 +336,287 @@ pub struct User {
     /// One of [`NAME_COLORS`], or empty for the default colour.
     #[serde(default)]
     pub name_color: String,
+    /// 0.6.0: uploaded custom `.ttf`/`.otf`/`.woff2` font media id for the profile name.
+    #[serde(default)]
+    pub name_font_media: Option<String>,
+    /// 0.6.0: animated name effect id (see [`NAME_EFFECTS`]).
+    #[serde(default)]
+    pub name_effect: String,
+    /// 0.6.0: secondary gradient/glow `#rrggbb` colour for the name effect.
+    #[serde(default)]
+    pub name_color_2: String,
+    /// 0.6.0: animated avatar frame id (see [`AVATAR_FRAMES`]).
+    #[serde(default)]
+    pub avatar_frame: String,
+    /// 0.6.0: `#rrggbb` accent colour for the avatar frame.
+    #[serde(default)]
+    pub avatar_frame_color: String,
+    /// 0.6.0: avatar clip shape id (see [`AVATAR_SHAPES`]).
+    #[serde(default)]
+    pub avatar_shape: String,
+    /// 0.6.0: mood emoji shown next to the display name.
+    #[serde(default)]
+    pub status_emoji: String,
+}
+
+// ---- 0.6.0: profile customization & guestbook ----
+
+pub const NAME_EFFECTS: [&str; 8] = ["", "gradient", "shimmer", "neon", "rainbow", "glitch", "fire", "wave"];
+pub const AVATAR_FRAMES: [&str; 9] = ["", "neon-spin", "rainbow", "fire", "glitch", "sparkle", "pixel", "cyber", "gold"];
+pub const AVATAR_SHAPES: [&str; 5] = ["circle", "squircle", "hexagon", "diamond", "star"];
+pub const PARTICLE_TYPES: [&str; 8] = ["", "snow", "embers", "stars", "matrix", "sakura", "confetti", "sparkles"];
+pub const CARD_STYLES: [&str; 6] = ["default", "glass", "crt", "retro90s", "brutalist", "wireframe"];
+pub const BANNER_EFFECTS: [&str; 6] = ["none", "fade", "blur", "scanlines", "tilt", "duotone"];
+
+pub fn valid_hex_opt(s: &str) -> bool {
+    valid_name_color(s)
+}
+
+pub fn valid_http_url(s: &str) -> bool {
+    let s = s.trim();
+    (s.starts_with("https://") || s.starts_with("http://"))
+        && s.len() <= 300
+        && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProfileAnthem {
+    Track {
+        track: Track,
+        #[serde(default)]
+        start: u32,
+    },
+    Audio {
+        media_id: String,
+        title: String,
+        artist: String,
+        #[serde(default)]
+        start: u32,
+    },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ProfileSticker {
+    pub media_id: String,
+    pub x: f32,
+    pub y: f32,
+    pub scale: f32,
+    pub rotation: f32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ProfileBadge {
+    #[serde(default)]
+    pub icon: String,
+    pub label: String,
+    #[serde(default)]
+    pub color: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ProfileLink {
+    pub label: String,
+    pub url: String,
+    #[serde(default)]
+    pub kind: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct ProfileCustom {
+    // 1. Custom profile card theme
+    pub card_bg: String,
+    pub card_bg_2: String,
+    pub card_bg_3: String,
+    pub card_angle: u16,
+    pub card_surface: String,
+    pub card_text: String,
+    pub card_accent: String,
+    pub banner_tint: bool,
+    // 2. Animated name effects
+    pub name_effect: String,
+    pub name_color_2: String,
+    // 3. Avatar frames & shapes
+    pub avatar_frame: String,
+    pub avatar_frame_color: String,
+    pub avatar_shape: String,
+    // 4. Live particle effects
+    pub particles: String,
+    pub particles_color: String,
+    // 5. Card & banner visual styles
+    pub card_style: String,
+    pub banner_effect: String,
+    // 6. Profile anthem
+    pub anthem: Option<ProfileAnthem>,
+    pub anthem_autoplay: bool,
+    // 7. Sticker scrapbook
+    pub stickers: Vec<ProfileSticker>,
+    // 8. Status, mood emoji, pronouns & flair badges
+    pub status_emoji: String,
+    pub status_text: String,
+    pub pronouns: String,
+    pub badges: Vec<ProfileBadge>,
+    // 9. Social / website links
+    pub links: Vec<ProfileLink>,
+    // 10. Guestbook toggle
+    pub guestbook_enabled: bool,
+}
+
+impl Default for ProfileCustom {
+    fn default() -> Self {
+        Self {
+            card_bg: String::new(),
+            card_bg_2: String::new(),
+            card_bg_3: String::new(),
+            card_angle: 135,
+            card_surface: String::new(),
+            card_text: String::new(),
+            card_accent: String::new(),
+            banner_tint: false,
+            name_effect: String::new(),
+            name_color_2: String::new(),
+            avatar_frame: String::new(),
+            avatar_frame_color: String::new(),
+            avatar_shape: "circle".into(),
+            particles: String::new(),
+            particles_color: String::new(),
+            card_style: "default".into(),
+            banner_effect: "none".into(),
+            anthem: None,
+            anthem_autoplay: false,
+            stickers: vec![],
+            status_emoji: String::new(),
+            status_text: String::new(),
+            pronouns: String::new(),
+            badges: vec![],
+            links: vec![],
+            guestbook_enabled: true,
+        }
+    }
+}
+
+impl ProfileCustom {
+    pub fn validate(&mut self) -> Result<(), &'static str> {
+        for hex in [
+            &mut self.card_bg,
+            &mut self.card_bg_2,
+            &mut self.card_bg_3,
+            &mut self.card_surface,
+            &mut self.card_text,
+            &mut self.card_accent,
+            &mut self.name_color_2,
+            &mut self.avatar_frame_color,
+            &mut self.particles_color,
+        ] {
+            *hex = hex.trim().to_ascii_lowercase();
+            if !valid_hex_opt(hex) {
+                return Err("Couleur hexadécimale invalide.");
+            }
+        }
+        if self.card_angle > 360 {
+            self.card_angle %= 360;
+        }
+        if !NAME_EFFECTS.contains(&self.name_effect.as_str()) {
+            return Err("Effet de nom inconnu.");
+        }
+        if !AVATAR_FRAMES.contains(&self.avatar_frame.as_str()) {
+            return Err("Cadre d'avatar inconnu.");
+        }
+        if self.avatar_shape.is_empty() {
+            self.avatar_shape = "circle".into();
+        }
+        if !AVATAR_SHAPES.contains(&self.avatar_shape.as_str()) {
+            return Err("Forme d'avatar inconnue.");
+        }
+        if !PARTICLE_TYPES.contains(&self.particles.as_str()) {
+            return Err("Effet de particules inconnu.");
+        }
+        if self.card_style.is_empty() {
+            self.card_style = "default".into();
+        }
+        if !CARD_STYLES.contains(&self.card_style.as_str()) {
+            return Err("Style de carte inconnu.");
+        }
+        if self.banner_effect.is_empty() {
+            self.banner_effect = "none".into();
+        }
+        if !BANNER_EFFECTS.contains(&self.banner_effect.as_str()) {
+            return Err("Effet de bannière inconnu.");
+        }
+        if let Some(ProfileAnthem::Audio { media_id, title, artist, .. }) = &mut self.anthem {
+            if media_id.trim().is_empty() || media_id.len() > 128 {
+                return Err("Audio d'hymne invalide.");
+            }
+            *title = title.trim().chars().take(80).collect();
+            *artist = artist.trim().chars().take(80).collect();
+            if title.is_empty() {
+                *title = "Hymne perso".into();
+            }
+        }
+        if self.stickers.len() > limits::PROFILE_STICKERS {
+            return Err("Trop de stickers sur le profil.");
+        }
+        for s in &self.stickers {
+            if s.media_id.is_empty() || s.media_id.len() > 128 {
+                return Err("Sticker invalide.");
+            }
+            if !(0.0..=1.0).contains(&s.x)
+                || !(0.0..=1.0).contains(&s.y)
+                || !(0.3..=2.5).contains(&s.scale)
+                || !s.rotation.is_finite()
+            {
+                return Err("Position du sticker invalide.");
+            }
+        }
+        self.status_emoji = self.status_emoji.trim().chars().take(8).collect();
+        self.status_text = self.status_text.trim().chars().take(60).collect();
+        self.pronouns = self.pronouns.trim().chars().take(24).collect();
+        if self.badges.len() > limits::PROFILE_BADGES {
+            return Err("Trop de badges.");
+        }
+        for b in &mut self.badges {
+            b.icon = b.icon.trim().chars().take(8).collect();
+            b.label = b.label.trim().chars().take(24).collect();
+            b.color = b.color.trim().to_ascii_lowercase();
+            if b.label.is_empty() {
+                return Err("Un badge ne peut pas être vide.");
+            }
+            if !valid_hex_opt(&b.color) {
+                return Err("Couleur de badge invalide.");
+            }
+        }
+        if self.links.len() > limits::PROFILE_LINKS {
+            return Err("Trop de liens.");
+        }
+        for l in &mut self.links {
+            l.label = l.label.trim().chars().take(32).collect();
+            l.url = l.url.trim().to_string();
+            l.kind = l.kind.trim().chars().take(24).collect();
+            if l.label.is_empty() || !valid_http_url(&l.url) {
+                return Err("Lien invalide (http:// ou https:// requis).");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct GuestbookEntry {
+    pub id: i64,
+    pub profile_user_id: i64,
+    pub author: User,
+    pub body: String,
+    #[serde(default)]
+    pub sticker_media: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct NewGuestbookEntry {
+    pub body: String,
+    #[serde(default)]
+    pub sticker_id: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -373,6 +665,14 @@ pub struct Profile {
     /// "" or one of [`NAME_COLORS`].
     #[serde(default)]
     pub name_color: Option<String>,
+    /// 0.6.0: uploaded custom font media id, or none to keep the current one.
+    #[serde(default)]
+    pub name_font_media: Option<String>,
+    #[serde(default)]
+    pub remove_name_font_media: bool,
+    /// 0.6.0: full profile customization payload.
+    #[serde(default)]
+    pub custom: Option<ProfileCustom>,
 }
 
 /// How the caller relates to another user.
@@ -406,6 +706,9 @@ pub struct UserProfile {
     pub online: bool,
     /// The one-to-one conversation between the caller and this user, if any (it may be locked).
     pub direct_id: Option<i64>,
+    /// 0.6.0: profile customization (card theme, effects, anthem, scrapbook, links, badges).
+    #[serde(default)]
+    pub custom: ProfileCustom,
 }
 
 /// An entry of `GET /api/friends`.
@@ -593,6 +896,38 @@ pub struct Reaction {
     pub emoji: String,
 }
 
+/// 0.6.0: temporary large file shared in chat (up to 1 GB, expires after 24 h).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct TempFile {
+    pub id: String,
+    pub name: String,
+    pub mime: String,
+    pub size: i64,
+    pub expires_at: i64,
+    #[serde(default)]
+    pub expired: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct InitTempUpload {
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct InitTempResponse {
+    pub id: String,
+    pub chunk_size: usize,
+    pub expires_at: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ChunkResponse {
+    pub uploaded: u64,
+    pub size: u64,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Message {
     pub id: i64,
@@ -627,6 +962,9 @@ pub struct Message {
     /// 0.5.0: the note this message answers.
     #[serde(default)]
     pub note: Option<NoteQuote>,
+    /// 0.6.0: temporary 24h large file attachment (up to 1 GB).
+    #[serde(default)]
+    pub temp_file: Option<TempFile>,
 }
 
 /// `PUT /api/messages/{id}`: new text of one of the caller's messages.
@@ -685,6 +1023,9 @@ pub struct NewMessage {
     /// 0.5.0: answers this friend's live note (one-to-one conversation with its author).
     #[serde(default)]
     pub note_user_id: Option<i64>,
+    /// 0.6.0: completed temporary large file id (`POST /api/temp-files/{id}/finish`).
+    #[serde(default)]
+    pub temp_file_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

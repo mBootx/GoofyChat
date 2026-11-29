@@ -94,6 +94,13 @@ pub fn Avatar(
     /// Side in px, when neither the normal nor the small size fits.
     #[props(default)]
     size: Option<u32>,
+    /// 0.6.0: animated avatar frame id & color + shape.
+    #[props(default)]
+    frame: String,
+    #[props(default)]
+    frame_color: String,
+    #[props(default)]
+    shape: String,
 ) -> Element {
     let initials: String = name
         .split_whitespace()
@@ -108,7 +115,14 @@ pub fn Avatar(
             class.push_str(extra);
         }
     }
+    if !frame.is_empty() {
+        class.push_str(&format!(" avatar-framed frame-{frame}"));
+    }
+    let shape_id = if shape.is_empty() { "circle" } else { shape.as_str() };
     let mut style = format!("background: hsl({hue} 60% 52%)");
+    if !frame_color.is_empty() {
+        style.push_str(&format!("; --frame-color: {frame_color}"));
+    }
     if let Some(px) = size {
         style.push_str(&format!("; width: {px}px; height: {px}px; font-size: {}px", px * 38 / 100));
     }
@@ -129,7 +143,7 @@ pub fn Avatar(
                     hover.set(false);
                 }
             },
-            div { class: "avatar-clip",
+            div { class: "avatar-clip shape-{shape_id}",
                 if let Some(id) = shown {
                     img { src: api::media_url(&id), alt: "", draggable: "false" }
                 } else {
@@ -158,6 +172,9 @@ pub fn UserAvatar(
             name: user.display_name.clone(),
             photo: user.avatar.clone(),
             still: user.avatar_still.clone(),
+            frame: user.avatar_frame.clone(),
+            frame_color: user.avatar_frame_color.clone(),
+            shape: user.avatar_shape.clone(),
             small, live, online, animate, size,
         }
     }
@@ -217,12 +234,52 @@ pub fn name_class(font: &str) -> String {
     }
 }
 
-/// Display name with the person's chosen font and colour.
+/// Display name with the person's chosen font (bundled or custom `.ttf`), colour,
+/// animated effect, and mood emoji.
 #[component]
 pub fn Name(user: User) -> Element {
-    let class = name_class(&user.name_font);
-    let style = name_style(&user.name_color);
-    rsx! { span { class, style, "{user.display_name}" } }
+    let mut class = name_class(&user.name_font);
+    if !user.name_effect.is_empty() {
+        class.push_str(&format!(" name-fx name-fx-{}", user.name_effect));
+    }
+    let mut style = name_style(&user.name_color);
+    let c1 = crate::theme::name_color(&user.name_color);
+    let c2 = if user.name_color_2.is_empty() {
+        String::new()
+    } else {
+        crate::theme::name_color(&user.name_color_2)
+    };
+    if !c1.is_empty() {
+        if !style.is_empty() {
+            style.push_str("; ");
+        }
+        style.push_str(&format!("--nc1: {c1}"));
+    }
+    if !c2.is_empty() {
+        if !style.is_empty() {
+            style.push_str("; ");
+        }
+        style.push_str(&format!("--nc2: {c2}"));
+    }
+    if let Some(fid) = &user.name_font_media {
+        crate::fonts::ensure_profile_font(fid);
+        if !style.is_empty() {
+            style.push_str("; ");
+        }
+        style.push_str(&format!(
+            "font-family: '{}', var(--app-font)",
+            crate::fonts::profile_font_family(fid)
+        ));
+    }
+    let mood = user.status_emoji.trim();
+    rsx! {
+        span { class, style,
+            "{user.display_name}"
+            if !mood.is_empty() {
+                span { class: "name-mood", " {mood}" }
+            }
+        }
+    }
 }
 
 const MONTHS: [&str; 12] = [
@@ -264,6 +321,13 @@ pub fn message_summary(message: &proto::Message) -> String {
     }
     if message.note.is_some() && message.body.is_empty() && message.media.is_none() && message.track.is_none() {
         return "Réponse à une note".into();
+    }
+    if let Some(tf) = &message.temp_file {
+        return if message.body.is_empty() {
+            format!("📦 {}", tf.name)
+        } else {
+            message.body.clone()
+        };
     }
     match &message.track {
         Some(track) => format!("🎵 {} — {}", track.title, track.artist),

@@ -48,6 +48,18 @@ const PRESETS = [
   { id: "mint", name: "Menthe", a: "#0fb39a", b: "#4ade80", on: "#04211b",
     l: ["#effaf7", "#ffffff", "#0c201c", "#5c7771", "#d8eee8", "#ffffff"],
     d: ["#061411", "#0c1f1b", "#e5f7f2", "#88aaa2", "#183531", "#132b27"] },
+  { id: "amoled", name: "AMOLED Pur", a: "#a855f7", b: "#ec4899", dark: true,
+    l: ["#000000", "#08080c", "#f5f5fa", "#88889a", "#171722", "#12121a"],
+    d: ["#000000", "#08080c", "#f5f5fa", "#88889a", "#171722", "#12121a"] },
+  { id: "catppuccin", name: "Catppuccin", a: "#cba6f7", b: "#f5c2e7", on: "#11111b",
+    l: ["#eff1f5", "#ffffff", "#4c4f69", "#6c6f85", "#ccd0da", "#e6e9ef"],
+    d: ["#1e1e2e", "#242437", "#cdd6f4", "#a6adc8", "#313244", "#2a2b3d"] },
+  { id: "cyberpunk", name: "Cyberpunk", a: "#fcee0a", b: "#00f0ff", on: "#090a0f", dark: true,
+    l: ["#0b0c14", "#121423", "#f8f9fa", "#8e96b8", "#242947", "#1a1e36"],
+    d: ["#0b0c14", "#121423", "#f8f9fa", "#8e96b8", "#242947", "#1a1e36"] },
+  { id: "terminal", name: "Terminal", a: "#22c55e", b: "#10b981", on: "#041208", dark: true,
+    l: ["#060b07", "#0c150e", "#c9f7d5", "#6aa87a", "#193320", "#102114"],
+    d: ["#060b07", "#0c150e", "#c9f7d5", "#6aa87a", "#193320", "#102114"] },
 ];
 
 const DEFAULT_LOOK = {
@@ -357,6 +369,12 @@ function loopTrack(track, start, fallback) {
 
 function startRing(s = sounds()) {
   const fallback = RINGS[s.ring] ? s.ring : "classic";
+  if (s.ring === "custom" && s.customRingId && window.GoofyCustomRing) {
+    try {
+      window.GoofyCustomRing.start(s.customRingId, Number(s.start) || 0);
+      return () => { window.GoofyCustomRing?.stop(); };
+    } catch {}
+  }
   if (s.ring === "track" && s.track?.url) return loopTrack(s.track, Number(s.start) || 0, "classic");
   return loopTone(fallback);
 }

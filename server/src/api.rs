@@ -6,7 +6,7 @@ use crate::{
     error::{bad, not_found, Error, Result},
     friends, internal, links, media, messages, music, notes, photos, profiles,
     state::AppState,
-    stickers, stories, ws,
+    stickers, stories, temp_files, ws,
 };
 use axum::{
     extract::{DefaultBodyLimit, Path, State},
@@ -29,10 +29,20 @@ pub fn router(state: AppState) -> Router {
         .route("/api/login", post(auth::login))
         .route("/api/logout", post(auth::logout))
         .route("/api/me", get(me).put(profiles::update_profile))
+        .route(
+            "/api/me/font",
+            post(profiles::upload_font).layer(DefaultBodyLimit::max(limits::FONT_BYTES as usize + 65_536)),
+        )
+        .route(
+            "/api/me/anthem-audio",
+            post(profiles::upload_anthem_audio).layer(DefaultBodyLimit::max(limits::ANTHEM_BYTES as usize + 65_536)),
+        )
         .route("/api/account/delete", post(account::delete_account))
         .route("/api/users", get(profiles::search_users))
         .route("/api/users/{id}", get(profiles::profile))
         .route("/api/users/{id}/media", get(profiles::shared_media))
+        .route("/api/users/{id}/guestbook", get(profiles::guestbook_list).post(profiles::guestbook_post))
+        .route("/api/users/{id}/guestbook/{entry_id}", delete(profiles::guestbook_delete))
         .route("/api/friends", get(friends::list))
         .route("/api/friends/{id}", delete(friends::remove))
         .route("/api/friends/requests", get(friends::requests).post(friends::send_request))
@@ -59,6 +69,13 @@ pub fn router(state: AppState) -> Router {
         .route("/api/messages/{id}/reaction", put(messages::react))
         .route("/api/media", post(media::upload).layer(DefaultBodyLimit::max(upload_limit)))
         .route("/api/media/{id}", get(media::download))
+        .route("/api/temp-files/init", post(temp_files::init))
+        .route(
+            "/api/temp-files/{id}/chunk",
+            post(temp_files::chunk).layer(DefaultBodyLimit::max(limits::TEMP_CHUNK_BYTES + 262_144)),
+        )
+        .route("/api/temp-files/{id}/finish", post(temp_files::finish))
+        .route("/api/temp-files/{id}", get(temp_files::download).delete(temp_files::cancel))
         .route("/api/links", get(links::get_links))
         .route("/api/links/navidrome", post(links::link_navidrome).delete(links::unlink_navidrome))
         .route("/api/links/photos", post(links::link_photos).delete(links::unlink_photos))

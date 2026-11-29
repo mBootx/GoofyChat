@@ -15,6 +15,40 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+  "Window",
+  "Document",
+  "Element",
+  "HtmlElement",
+  "CssStyleDeclaration",
+  "Storage",
+  "HtmlInputElement",
+  "File",
+  "FileList",
+  "Blob",
+  "BlobPropertyBag",
+  "DomStringList",
+  "FormData",
+  "Url",
+  "HtmlAudioElement",
+  "HtmlCanvasElement",
+  "CanvasRenderingContext2d",
+  "FontFace",
+  "FontFaceSet",
+  "IdbFactory",
+  "IdbOpenDbRequest",
+  "IdbDatabase",
+  "IdbTransaction",
+  "IdbTransactionMode",
+  "IdbObjectStore",
+  "IdbRequest",
+  "IdbVersionChangeEvent",
+  "Event",
+  "EventTarget",
+  "Performance",
+  "DomRect",
+  "MediaQueryList",
+] }
 
 [profile.release]
 opt-level = "s"
