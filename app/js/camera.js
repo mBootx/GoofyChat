@@ -12,7 +12,8 @@ let facing = "user";
 let videoId = "";
 let generation = 0;       // bumped by close/reopen, to drop late permission answers
 let shot = null;          // { blob, url, name, video }
-let recorder = null;      // { rec, chunks, mime, started, timer, raf, done }
+let recorder = null;      // { rec, chunks, mime, started, timer, raf, audio }
+let starting = null;      // { } while the microphone is being acquired for a recording
 
 function stopStream() {
   stream?.getTracks().forEach((t) => t.stop());
@@ -23,17 +24,35 @@ async function getStream(mode) {
   if (!navigator.mediaDevices?.getUserMedia) throw "Caméra indisponible sur cet appareil.";
   const video = { facingMode: { ideal: mode }, width: { ideal: 1920 }, height: { ideal: 1080 } };
   try {
-    return await navigator.mediaDevices.getUserMedia({ video, audio: true });
+    // Video only: opening the microphone here would switch Bluetooth earbuds to the
+    // hands-free profile. The microphone is requested when a recording starts.
+    return await navigator.mediaDevices.getUserMedia({ video, audio: false });
   } catch (e) {
-    // The microphone may be refused or missing: photos and silent videos still work.
+    const name = e?.name || "";
+    if (name === "NotFoundError" || name === "OverconstrainedError") throw "Aucune caméra trouvée.";
+    throw "Accès à la caméra refusé.";
+  }
+}
+
+// The microphone for one recording, or null when refused or missing (silent video).
+// Without echo cancellation etc. Android avoids the voice-communication input path.
+async function getAudio() {
+  const devices = navigator.mediaDevices;
+  try {
+    return await devices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+    });
+  } catch {
     try {
-      return await navigator.mediaDevices.getUserMedia({ video, audio: false });
-    } catch (e2) {
-      const name = e2?.name || e?.name || "";
-      if (name === "NotFoundError" || name === "OverconstrainedError") throw "Aucune caméra trouvée.";
-      throw "Accès à la caméra refusé.";
+      return await devices.getUserMedia({ audio: true });
+    } catch {
+      return null;
     }
   }
+}
+
+function stopAudio(audio) {
+  audio?.getTracks().forEach((t) => t.stop());
 }
 
 async function attach() {
@@ -71,7 +90,7 @@ export async function cameraOpen(id, mode) {
 }
 
 export async function cameraFlip() {
-  if (recorder || !stream) return;
+  if (recorder || starting || !stream) return;
   const mine = ++generation;
   const next = facing === "user" ? "environment" : "user";
   stopStream();
@@ -116,16 +135,33 @@ function recordingType() {
 }
 
 // Starts a video; onTick(fraction 0..1 as a string) while it runs; stops by itself at maxMs
-// and then calls onAuto(url).
-export function cameraRecordStart(maxMs, onTick, onAuto) {
-  if (recorder || !stream) return false;
+// and then calls onAuto(url). Async: the microphone is requested now. Resolves to false when
+// nothing started (busy, or cancelled by cameraRecordCancel / close while waiting).
+export async function cameraRecordStart(maxMs, onTick, onAuto) {
+  if (recorder || starting || !stream) return false;
   const type = recordingType();
   if (type === null) throw "Vidéo impossible sur cet appareil.";
-  const options = { videoBitsPerSecond: 2_500_000, audioBitsPerSecond: 128_000 };
+  const ticket = {};
+  const mine = generation;
+  starting = ticket;
+  const audio = await getAudio();
+  if (starting !== ticket || mine !== generation || !stream) {
+    // Released or closed while the microphone was being acquired.
+    stopAudio(audio);
+    return false;
+  }
+  starting = null;
+  const options = { videoBitsPerSecond: 2_500_000 };
+  if (audio) options.audioBitsPerSecond = 128_000;
   if (type) options.mimeType = type;
   let rec;
-  try { rec = new MediaRecorder(stream, options); } catch { throw "Vidéo impossible sur cet appareil."; }
-  const current = { rec, chunks: [], mime: rec.mimeType || type || "video/webm", started: Date.now() };
+  try {
+    rec = new MediaRecorder(new MediaStream([...stream.getVideoTracks(), ...(audio?.getAudioTracks() ?? [])]), options);
+  } catch {
+    stopAudio(audio);
+    throw "Vidéo impossible sur cet appareil.";
+  }
+  const current = { rec, chunks: [], mime: rec.mimeType || type || "video/webm", started: Date.now(), audio };
   rec.ondataavailable = (e) => { if (e.data?.size) current.chunks.push(e.data); };
   rec.start(500);
   recorder = current;
@@ -142,6 +178,11 @@ export function cameraRecordStart(maxMs, onTick, onAuto) {
   return true;
 }
 
+// Abandons a recording whose microphone is still being acquired (no recorder yet).
+export function cameraRecordCancel() {
+  starting = null;
+}
+
 export async function cameraRecordStop() {
   const current = recorder;
   if (!current) return "";
@@ -152,6 +193,8 @@ export async function cameraRecordStop() {
     current.rec.onstop = done;
     try { current.rec.stop(); } catch { done(); }
   });
+  // Back to music quality on Bluetooth earbuds; the video preview keeps running.
+  stopAudio(current.audio);
   const mime = current.mime.split(";")[0] || "video/webm";
   const blob = new Blob(current.chunks, { type: mime });
   if (!blob.size || Date.now() - current.started < 300) throw "Vidéo trop courte.";
@@ -167,6 +210,7 @@ export function cameraShutter(buttonId, maxMs, callback) {
   let hold = null;
   let pressed = false;
   let busy = false;
+  let acquiring = false;   // the hold timer fired and the recording is starting
   const fail = (e) => callback("err:" + (typeof e === "string" ? e : "Échec de la capture."));
   const finish = () => {
     button.style.setProperty("--p", "0");
@@ -177,11 +221,12 @@ export function cameraShutter(buttonId, maxMs, callback) {
     e.preventDefault();
     pressed = true;
     try { button.setPointerCapture(e.pointerId); } catch {}
-    hold = setTimeout(() => {
+    hold = setTimeout(async () => {
       hold = null;
       if (!pressed) return;
+      acquiring = true;
       try {
-        const started = cameraRecordStart(
+        const started = await cameraRecordStart(
           maxMs,
           (p) => button.style.setProperty("--p", p),
           (url) => {
@@ -196,7 +241,12 @@ export function cameraShutter(buttonId, maxMs, callback) {
           window.GoofyBridge?.vibrate(12);
           callback("rec");
         }
-      } catch (err) { fail(err); }
+      } catch (err) {
+        pressed = false;
+        fail(err);
+      } finally {
+        acquiring = false;
+      }
     }, HOLD_MS);
   };
   const up = async () => {
@@ -207,6 +257,11 @@ export function cameraShutter(buttonId, maxMs, callback) {
       if (hold) {
         clearTimeout(hold);
         hold = null;
+        callback("photo:" + await cameraShoot());
+      } else if (acquiring && !recorder) {
+        // Released while the microphone is being acquired: no recorder yet, so drop the
+        // start (its microphone is stopped) and keep the shot as a photo.
+        cameraRecordCancel();
         callback("photo:" + await cameraShoot());
       } else if (recorder) {
         finish();
@@ -252,12 +307,14 @@ export function cameraRetake() {
 // Releases the camera and the microphone. An upload in progress keeps its own blob.
 export function cameraClose() {
   generation++;
+  starting = null;
   const current = recorder;
   recorder = null;
   if (current) {
     clearTimeout(current.timer);
     cancelAnimationFrame(current.raf);
     try { current.rec.stop(); } catch {}
+    stopAudio(current.audio);
   }
   stopStream();
   if (shot) URL.revokeObjectURL(shot.url);

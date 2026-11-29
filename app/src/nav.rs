@@ -2,7 +2,7 @@
 //! user panel (contract 0.4.0 §7.2, §7.3).
 
 use crate::{
-    activity, home, profile, screens,
+    activity, home, notes, profile, screens,
     ui::{Icon, Name, UserAvatar},
     Ctx, Screen, Tab,
 };
@@ -95,6 +95,8 @@ pub fn SideNav() -> Element {
                 span { "Messages" }
                 button { class: "icon", title: "Nouvelle discussion", onclick: move |_| ctx.open(Screen::New), Icon { name: "plus" } }
             }
+            // 0.5.0: friends' notes above the conversations (compact on the wide layout).
+            notes::NotesRow {}
             screens::ConversationList {}
             UserPanel { side_open }
         }

@@ -86,6 +86,10 @@
 .search-field input { flex: 1; min-width: 0; padding: 12px 0; }
 .search-field input::-webkit-search-cancel-button { display: none; }
 .music-results { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; margin: 0 -6px; padding: 0 6px; }
+.random-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 8px 2px; color: var(--muted); font-size: 13px; font-weight: 600; }
+.shuffle-btn { padding: 6px 12px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); font-size: 13px; font-weight: 600; transition: transform var(--dur-instant) var(--ease-out), opacity var(--dur-fast) var(--ease-out); }
+.shuffle-btn:active { transform: scale(.95); }
+.shuffle-btn:disabled { opacity: .5; }
 .music-row { display: flex; align-items: center; gap: 10px; padding: 8px; border-radius: 12px; }
 .music-row:hover, .music-row.playing { background: color-mix(in srgb, var(--accent) 9%, transparent); }
 .music-row .cover { width: 48px; height: 48px; }

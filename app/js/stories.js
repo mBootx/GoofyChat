@@ -10,7 +10,9 @@ const MAX_VIDEO_MS = 30000;       // proto::limits::STORY_VIDEO_MS
 const MIN_RECORD_MS = 700;        // shorter holds become a photo
 const VIDEO_TYPES = ["video/mp4", "video/webm", "video/quicktime"];
 
-let stream = null;     // live camera (and microphone when allowed)
+let stream = null;     // live camera (video only)
+let audioStream = null; // microphone, only while a video is recorded
+let starting = null;   // ticket of a recording waiting for the microphone
 let preview = null;    // <video> showing the camera
 let facing = "environment";
 let opening = 0;       // bumped on close so a late getUserMedia is dropped
@@ -47,16 +49,31 @@ function cameraError(e) {
 
 async function getStream(mode) {
   const video = { facingMode: { ideal: mode }, width: { ideal: 1920 }, height: { ideal: 1080 } };
+  // Video only: opening the microphone here would switch Bluetooth earbuds to the
+  // hands-free profile. The microphone is requested when a recording starts.
+  return navigator.mediaDevices.getUserMedia({ video, audio: false });
+}
+
+// The microphone for one recording, or null when refused or missing (silent video).
+// Without echo cancellation etc. Android avoids the voice-communication input path.
+async function getAudio() {
+  const devices = navigator.mediaDevices;
   try {
-    // The microphone is for held-shutter videos; photos work without it.
-    return await navigator.mediaDevices.getUserMedia({ video, audio: true });
-  } catch (first) {
+    return await devices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+    });
+  } catch {
     try {
-      return await navigator.mediaDevices.getUserMedia({ video, audio: false });
+      return await devices.getUserMedia({ audio: true });
     } catch {
-      throw first;
+      return null;
     }
   }
+}
+
+function stopAudio() {
+  if (audioStream) audioStream.getTracks().forEach((t) => t.stop());
+  audioStream = null;
 }
 
 // Starts the camera in the <video id=videoId>. facing: "user", "environment" or "" (back
@@ -89,7 +106,7 @@ export async function storyCameraOpen(videoId, mode) {
 
 // Switches between the front and back cameras. Resolves to the new facing.
 export async function storyFlip() {
-  if (!preview || recorder) return facing;
+  if (!preview || recorder || starting) return facing;
   const id = preview.id;
   return storyCameraOpen(id, facing === "user" ? "environment" : "user");
 }
@@ -140,17 +157,31 @@ function clearTimers() {
 }
 
 // Starts recording a video (held shutter). onTick receives the elapsed milliseconds as a
-// string, then "end" when the recording stopped by itself at maxMs.
-export function storyRecordStart(maxMs, onTick) {
-  if (!stream || recorder) throw "La caméra n'est pas encore prête.";
+// string, then "end" when the recording stopped by itself at maxMs. Async: the microphone is
+// requested now. Resolves to true when recording, false when closed meanwhile.
+export async function storyRecordStart(maxMs, onTick) {
+  if (!stream || recorder || starting) throw "La caméra n'est pas encore prête.";
   const type = recorderType();
   if (type === null) throw "L'enregistrement vidéo n'est pas pris en charge ici.";
+  const ticket = {};
+  const mine = opening;
+  starting = ticket;
+  const audio = await getAudio();
+  if (starting !== ticket || mine !== opening || !stream) {
+    // The camera was closed while the microphone was being acquired.
+    if (audio) audio.getTracks().forEach((t) => t.stop());
+    if (starting === ticket) starting = null;
+    return false;
+  }
+  starting = null;
+  audioStream = audio;
   const options = { videoBitsPerSecond: 2500000 };
   if (type) options.mimeType = type;
   let rec;
   try {
-    rec = new MediaRecorder(stream, options);
+    rec = new MediaRecorder(new MediaStream([...stream.getVideoTracks(), ...(audio ? audio.getAudioTracks() : [])]), options);
   } catch {
+    stopAudio();
     throw "L'enregistrement vidéo n'est pas pris en charge ici.";
   }
   recorder = rec;
@@ -178,6 +209,7 @@ export async function storyRecordStop() {
   if (rec.state !== "inactive") rec.stop();
   await recordDone;
   recorder = null;
+  stopAudio(); // back to music quality on Bluetooth earbuds; the preview keeps running
   const parts = chunks;
   chunks = [];
   if (elapsed < MIN_RECORD_MS || !parts.length) return "";
@@ -288,11 +320,13 @@ export function storyDiscard() {
 // Stops everything: recording, camera, prepared file.
 export function storyCameraClose() {
   opening++;
+  starting = null;
   clearTimers();
   if (recorder) {
     try { if (recorder.state !== "inactive") recorder.stop(); } catch {}
     recorder = null;
   }
+  stopAudio();
   chunks = [];
   storyDiscard();
   stopStream();
@@ -302,9 +336,17 @@ export function storyCameraClose() {
 // ---- viewer ----
 
 // Plays a story video with sound; falls back to muted when the browser refuses sound.
-export function storyVideoStart(id) {
+// withMusic (0.5.0): the story has a song, so the video stays muted and plays beside it
+// (data-with-music, see js/decor.js).
+export function storyVideoStart(id, withMusic) {
   const v = document.getElementById(id);
   if (!v) return;
+  if (withMusic) {
+    v.muted = true;
+    v.dataset.withMusic = "1";
+    v.play().catch(() => {});
+    return;
+  }
   v.muted = false;
   const p = v.play();
   if (p && p.catch) {
@@ -319,8 +361,16 @@ export function storyVideoStart(id) {
 export function storyVideoPaused(id, paused) {
   const v = document.getElementById(id);
   if (!v) return;
+  // A held video is not resumed when the story's song starts (js/decor.js).
+  if (paused) v.dataset.held = "1";
+  else delete v.dataset.held;
   if (paused) v.pause();
   else if (v.paused && !v.ended) v.play().catch(() => {});
+}
+
+// Plays the live camera again after a preview: the decor song may have paused it.
+export function storyCameraResume() {
+  if (preview && stream && preview.paused) preview.play().catch(() => {});
 }
 
 // Short haptic feedback via the shared bridge (no-op where unsupported).

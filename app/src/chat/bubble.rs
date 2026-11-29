@@ -7,7 +7,7 @@ use crate::{
 };
 use dioxus::core::spawn_forever;
 use dioxus::prelude::*;
-use proto::{Conversation, Media, Message, Quote, React, REACTIONS};
+use proto::{Conversation, Media, Message, NoteQuote, Quote, React, REACTIONS};
 
 /// Adds the reaction, or removes it when it is already the user's.
 pub fn toggle_reaction(ctx: Ctx, message: &Message, emoji: String) {
@@ -50,6 +50,9 @@ fn tally(message: &Message, me: i64) -> Vec<(&'static str, usize, bool)> {
 }
 
 fn quoted(quote: &Quote) -> String {
+    if quote.sticker && !quote.deleted {
+        return "Sticker".into();
+    }
     ui::summary(&quote.body, quote.mime.as_deref(), quote.deleted)
 }
 
@@ -119,7 +122,16 @@ pub fn Bubble(
     let me = ctx.my_id();
     let m = &message;
     let mine = m.sender.id == me;
+    // 0.5.0: a sticker is shown large, without the bubble around it.
+    let sticker = m.sticker && !m.deleted && m.media.is_some();
+    // 0.5.0: text and stickers over a photo or video.
+    let layered = !m.layers.is_empty()
+        && !m.deleted
+        && m.media.as_ref().is_some_and(|media| media.mime.starts_with("image/") || media.mime.starts_with("video/"));
     let mut class = String::from(if mine { "bubble mine" } else { "bubble" });
+    if sticker {
+        class.push_str(" sticker-msg");
+    }
     if m.mentions.contains(&me) && !m.deleted {
         class.push_str(" mentioned");
     }
@@ -141,11 +153,25 @@ pub fn Bubble(
                     span { "{quoted(quote)}" }
                 }
             }
+            if let Some(note) = m.note.clone().filter(|_| !m.deleted) {
+                NoteQuoteLine { note }
+            }
             if m.deleted {
                 div { class: "gone", "Message supprimé" }
             }
             if let Some(media) = m.media.clone() {
-                Attachment { media, message: m.id, mine }
+                if sticker {
+                    img { class: "sticker-img", src: api::media_url(&media.id), alt: "Sticker", draggable: "false", decoding: "async" }
+                } else if layered {
+                    // Exactly the displayed media rectangle (uncropped), so the layers land
+                    // where they were placed (contract §5.2).
+                    div { class: "layered",
+                        Attachment { media, message: m.id, mine }
+                        crate::decor::Layers { layers: m.layers.clone() }
+                    }
+                } else {
+                    Attachment { media, message: m.id, mine }
+                }
             }
             if let Some(track) = m.track.clone().filter(|_| !m.deleted) {
                 crate::music::TrackCard { track, slot: format!("msg:{}", m.id) }
@@ -185,6 +211,56 @@ pub fn Bubble(
             }
             for n in pops {
                 span { key: "{n}", class: "heart-pop", aria_hidden: "true", "❤️" }
+            }
+        }
+    }
+}
+
+/// Display name of a friend or of a member of a known conversation.
+fn person_name(ctx: Ctx, id: i64) -> String {
+    if let Some(friend) = ctx.friend(id) {
+        return friend.user.display_name;
+    }
+    ctx.conversations
+        .peek()
+        .iter()
+        .flat_map(|c| c.members.iter())
+        .find(|u| u.id == id)
+        .map(|u| u.display_name.clone())
+        .unwrap_or_default()
+}
+
+/// 0.5.0: the note a message answers, above its text.
+#[component]
+fn NoteQuoteLine(note: NoteQuote) -> Element {
+    let ctx = use_context::<Ctx>();
+    let label = if note.user_id == ctx.my_id() {
+        "A répondu à ta note".to_string()
+    } else {
+        match person_name(ctx, note.user_id) {
+            name if name.is_empty() => "Réponse à une note".to_string(),
+            name => format!("Réponse à la note de {name}"),
+        }
+    };
+    let extra = match (&note.track, note.sticker, note.video) {
+        (Some(track), _, _) => Some(format!("♪ {track}")),
+        (None, true, _) => Some("Sticker".to_string()),
+        (None, false, true) => Some("Vidéo".to_string()),
+        _ => None,
+    };
+    let text = note.text.trim().to_string();
+    rsx! {
+        div { class: "note-quote",
+            span { class: "nq-label", Icon { name: "note" } "{label}" }
+            if !text.is_empty() || extra.is_some() {
+                div { class: "nq-bubble",
+                    if !text.is_empty() {
+                        span { class: "nq-text", "{text}" }
+                    }
+                    if let Some(extra) = extra {
+                        span { class: "nq-extra", "{extra}" }
+                    }
+                }
             }
         }
     }
@@ -267,6 +343,13 @@ pub fn MessageMenu(message: Message, x: f64, y: f64, locked: bool, on_close: Eve
     let editable = mine && !m.deleted && m.track.is_none() && !m.body.is_empty() && !locked;
     let copy_text = m.body.clone();
     let delete_path = format!("/api/messages/{}", m.id);
+    // 0.5.0: someone else's sticker that is not in the library yet.
+    let savable = m
+        .media
+        .as_ref()
+        .filter(|_| m.sticker && !m.deleted)
+        .map(|media| media.id.clone())
+        .filter(|id| !crate::stickers::owned(ctx, id));
     rsx! {
         div { class: "msg-menu-backdrop", onclick: move |_| on_close.call(()),
             oncontextmenu: move |e| { e.prevent_default(); on_close.call(()); } }
@@ -312,6 +395,20 @@ pub fn MessageMenu(message: Message, x: f64, y: f64, locked: bool, on_close: Eve
                         });
                     },
                     {menu_icon("copy")} "Copier"
+                }
+            }
+            if let Some(media_id) = savable {
+                button { class: "msg-menu-item", role: "menuitem",
+                    onclick: move |_| {
+                        let media_id = media_id.clone();
+                        on_close.call(());
+                        spawn_forever(async move {
+                            if crate::stickers::add(ctx, media_id).await.is_some() {
+                                ctx.notify("Ajouté à tes stickers");
+                            }
+                        });
+                    },
+                    Icon { name: "sticker" } "Ajouter à mes stickers"
                 }
             }
             if editable {

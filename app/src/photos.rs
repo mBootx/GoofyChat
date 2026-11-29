@@ -1,10 +1,10 @@
 //! "Envoyer depuis mes photos": the attach menu of the composer and a picker for the
 //! photos and videos SelfHost-hub backed up to FileBrowser.
 
-use crate::{api, chat, js, links::LinkNeeded, music, ui::Icon, Ctx, Overlay};
+use crate::{api, chat, js, links::LinkNeeded, music, stickers, ui::Icon, Ctx, Overlay};
 use dioxus::core::spawn_forever;
 use dioxus::prelude::*;
-use proto::{ImportPhoto, Media, Message, NewMessage, Photo};
+use proto::{ImportPhoto, Media, Message, NewMessage, Photo, Sticker};
 use serde::Deserialize;
 use wasm_bindgen::JsValue;
 
@@ -17,11 +17,14 @@ pub enum Panel {
     Attach,
     Photos,
     Music,
+    /// 0.5.0: the sticker picker; a pick sends the sticker at once.
+    Stickers,
 }
 
 /// Whichever composer layer is open. `panel` and `replying` belong to the conversation.
 #[component]
 pub fn ComposerPanel(id: i64, panel: Signal<Option<Panel>>, replying: Signal<Option<Message>>) -> Element {
+    let ctx = use_context::<Ctx>();
     let reply_to = replying.read().as_ref().map(|m| m.id);
     match panel() {
         None => rsx! {},
@@ -35,6 +38,27 @@ pub fn ComposerPanel(id: i64, panel: Signal<Option<Panel>>, replying: Signal<Opt
                         replying.set(None);
                     }
                 },
+            }
+        },
+        Some(Panel::Stickers) => rsx! {
+            stickers::StickerPicker {
+                on_pick: move |sticker: Sticker| {
+                    panel.set(None);
+                    let quoted = replying.peek().clone();
+                    replying.set(None);
+                    // Keeps going if the conversation is left meanwhile.
+                    spawn_forever(async move {
+                        let message = NewMessage { sticker_id: Some(sticker.id), reply_to: quoted.as_ref().map(|m| m.id), ..Default::default() };
+                        if !chat::post_message(ctx, id, message).await {
+                            if let Ok(mut r) = replying.try_write() {
+                                if r.is_none() {
+                                    *r = quoted;
+                                }
+                            }
+                        }
+                    });
+                },
+                on_close: move |_| panel.set(None),
             }
         },
     }
@@ -270,6 +294,7 @@ fn PhotoPicker(id: i64, panel: Signal<Option<Panel>>, replying: Signal<Option<Me
                             media_id: Some(media.id),
                             reply_to: if i == 0 { reply_to } else { None },
                             track_id: None,
+                            ..Default::default()
                         };
                         if !chat::post_message(ctx, id, message).await {
                             failed += 1;

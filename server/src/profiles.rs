@@ -209,7 +209,7 @@ pub async fn shared_media(
     let rows: Vec<(i64, i64, String, String, String, i64, i64)> = sqlx::query_as(
         "SELECT m.id, m.sender_id, f.id, f.mime, f.name, f.size, m.created_at
          FROM messages m JOIN media f ON f.id = m.media_id
-         WHERE m.conversation_id = ? AND m.deleted = 0 AND m.id < ?
+         WHERE m.conversation_id = ? AND m.deleted = 0 AND m.sticker = 0 AND m.id < ?
            AND (f.mime LIKE 'image/%' OR f.mime LIKE 'video/%')
          ORDER BY m.id DESC LIMIT ?",
     )

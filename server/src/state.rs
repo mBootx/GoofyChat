@@ -115,6 +115,17 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         ("messages", "track_album", "TEXT"),
         ("messages", "track_duration", "INTEGER"),
         ("messages", "track_cover", "INTEGER"),
+        // 0.5.0
+        ("messages", "sticker", "INTEGER NOT NULL DEFAULT 0"),
+        ("messages", "layers", "TEXT NOT NULL DEFAULT ''"),
+        ("messages", "note_quote", "TEXT"),
+        ("stories", "layers", "TEXT NOT NULL DEFAULT ''"),
+        ("stories", "track_id", "TEXT"),
+        ("stories", "track_title", "TEXT"),
+        ("stories", "track_artist", "TEXT"),
+        ("stories", "track_album", "TEXT"),
+        ("stories", "track_duration", "INTEGER"),
+        ("stories", "track_cover", "INTEGER"),
     ];
     for (table, column, kind) in COLUMNS {
         let found = sqlx::query("SELECT 1 FROM pragma_table_info(?) WHERE name = ?")

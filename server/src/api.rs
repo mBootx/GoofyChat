@@ -4,9 +4,9 @@ use crate::{
     account,
     auth::{self, now_ms, Auth, UserRow, USER_COLS},
     error::{bad, not_found, Error, Result},
-    friends, internal, links, media, messages, music, photos, profiles,
+    friends, internal, links, media, messages, music, notes, photos, profiles,
     state::AppState,
-    stories, ws,
+    stickers, stories, ws,
 };
 use axum::{
     extract::{DefaultBodyLimit, Path, State},
@@ -46,6 +46,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/stories/{id}/reshare", post(stories::reshare))
         .route("/api/stories/{id}/media", get(stories::media))
         .route("/api/stories/{id}/poster", get(stories::poster))
+        .route("/api/stickers", get(stickers::list).post(stickers::add))
+        .route("/api/stickers/{id}", delete(stickers::remove))
+        .route("/api/notes", get(notes::list).put(notes::put).delete(notes::delete))
         .route("/api/blocks", get(account::blocked))
         .route("/api/blocks/{id}", put(account::block).delete(account::unblock))
         .route("/api/conversations", get(list_conversations).post(create_conversation))
@@ -60,6 +63,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/links/navidrome", post(links::link_navidrome).delete(links::unlink_navidrome))
         .route("/api/links/photos", post(links::link_photos).delete(links::unlink_photos))
         .route("/api/music/search", get(music::search))
+        .route("/api/music/random", get(music::random))
         .route("/api/music/{id}/stream", get(music::stream))
         .route("/api/music/{id}/cover", get(music::cover))
         .route("/api/activity", get(music::activity))

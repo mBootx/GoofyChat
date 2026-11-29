@@ -68,7 +68,13 @@ CREATE TABLE IF NOT EXISTS messages (
     track_duration  INTEGER,
     track_cover     INTEGER,
     -- Unix ms of the last edit by the sender.
-    edited_at       INTEGER
+    edited_at       INTEGER,
+    -- 0.5.0: `media_id` is a sticker (sent from the sender's library).
+    sticker         INTEGER NOT NULL DEFAULT 0,
+    -- 0.5.0: JSON of Vec<proto::Layer> drawn over the media; '' = none.
+    layers          TEXT NOT NULL DEFAULT '',
+    -- 0.5.0: JSON of proto::NoteQuote, the note this message answers (copied when sent).
+    note_quote      TEXT
 );
 
 -- goofysound (Navidrome) account of a user: never the password, only a
@@ -149,7 +155,16 @@ CREATE TABLE IF NOT EXISTS stories (
     height      INTEGER NOT NULL DEFAULT 0,
     duration_ms INTEGER NOT NULL DEFAULT 0,
     created_at  INTEGER NOT NULL,
-    expires_at  INTEGER NOT NULL            -- went live + 24 h; 0 while processing
+    expires_at  INTEGER NOT NULL,           -- went live + 24 h; 0 while processing
+    -- 0.5.0: JSON of Vec<proto::Layer>; '' = none. Copied by a reshare.
+    layers      TEXT NOT NULL DEFAULT '',
+    -- 0.5.0: the song played with the story, copied when posted (like messages).
+    track_id       TEXT,
+    track_title    TEXT,
+    track_artist   TEXT,
+    track_album    TEXT,
+    track_duration INTEGER,
+    track_cover    INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_stories_author ON stories(author_id, id);
 CREATE INDEX IF NOT EXISTS idx_stories_state ON stories(state, expires_at);
@@ -176,6 +191,49 @@ CREATE TABLE IF NOT EXISTS story_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_story_jobs_state ON story_jobs(state, id);
 CREATE INDEX IF NOT EXISTS idx_story_jobs_story ON story_jobs(story_id);
+
+-- 0.5.0: a user's sticker library. The media may belong to someone else (a sticker
+-- saved from a message); it goes with its owner's account.
+CREATE TABLE IF NOT EXISTS stickers (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    media_id   TEXT NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    UNIQUE (owner_id, media_id)
+);
+CREATE INDEX IF NOT EXISTS idx_stickers_media ON stickers(media_id);
+
+-- 0.5.0: one note per user, replaced by PUT /api/notes, visible to friends until
+-- expires_at (expired rows are deleted by the stories expire loop).
+CREATE TABLE IF NOT EXISTS notes (
+    user_id        INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    text           TEXT NOT NULL,
+    track_id       TEXT,
+    track_title    TEXT,
+    track_artist   TEXT,
+    track_album    TEXT,
+    track_duration INTEGER,
+    track_cover    INTEGER,
+    -- Media ids (not foreign keys: a sticker may be someone else's media).
+    sticker_media  TEXT,
+    video_media    TEXT,
+    created_at     INTEGER NOT NULL,
+    expires_at     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_notes_expires ON notes(expires_at);
+CREATE INDEX IF NOT EXISTS idx_notes_sticker ON notes(sticker_media);
+CREATE INDEX IF NOT EXISTS idx_notes_video ON notes(video_media);
+
+-- 0.5.0: media used by sticker layers of a message or a story, so that media cleanup
+-- and the sticker-save check find them. One of message_id / story_id is set.
+CREATE TABLE IF NOT EXISTS layer_media (
+    media_id   TEXT NOT NULL,
+    message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE,
+    story_id   INTEGER REFERENCES stories(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_layer_media_media ON layer_media(media_id);
+CREATE INDEX IF NOT EXISTS idx_layer_media_message ON layer_media(message_id);
+CREATE INDEX IF NOT EXISTS idx_layer_media_story ON layer_media(story_id);
 
 CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, id);
 CREATE INDEX IF NOT EXISTS idx_messages_media ON messages(media_id);

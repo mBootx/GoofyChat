@@ -3,10 +3,15 @@
 Self-hosted chat for Android, Windows and Linux: friends (added by username),
 one-to-one and group conversations, rich profiles (bio, banner, animated avatar,
 name font and colour), 24-hour photo and video stories with a private archive,
-photo, video and audio sending, in-chat camera, voice messages, replies,
-reactions, edits, `@mentions`, typing indicators, read receipts, online
-presence, one-to-one voice and video calls with screen sharing, and
-notifications without any third-party push service. People can block each other,
+photo, video and audio sending, in-chat camera, voice messages, replies
+(also by swiping a message left), reactions, edits, `@mentions`, typing
+indicators, read receipts, online presence, one-to-one voice and video calls
+with screen sharing, and notifications without any third-party push service.
+Since 0.5.0: text, stickers and a song over story and chat-camera photos and
+videos; a sticker library (import an image whole or cut it out, send stickers,
+save other people's); 24-hour notes (100 characters plus a song, a sticker or a
+short video) on top of the Messages tab; and every friend with their online
+status on the home row. People can block each other,
 leave groups, delete their messages and delete their account. Each device can
 change the theme, accent colour, bubble style and colours, message font, chat
 wallpaper, text size, reduced motion and ringtone. The interface is in French.

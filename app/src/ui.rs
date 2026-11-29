@@ -61,6 +61,14 @@ pub fn Icon(name: &'static str) -> Element {
         "expand" => "M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3",
         "shrink" => "M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7",
         "eye" => "M1 12s4-8 11-8 11 8 11 8-4 8-11 8S1 12 1 12zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z",
+        // 0.5.0 icons
+        "sticker" => "M15.5 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h9.5L21 14.5V5a2 2 0 0 0-2-2h-3.5zM14 21v-5a2 2 0 0 1 2-2h5M8.5 10h.01M15.5 10h.01M8.5 14.5a4.5 4.5 0 0 0 4 1.5",
+        "text" => "M4 7V4h16v3M9 20h6M12 4v16",
+        "scissors" => "M6 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM20 4L8.1 15.9M14.5 14.5L20 20M8.1 8.1L12 12",
+        "note" => "M21 11.5a8.4 8.4 0 0 1-9 8.4 8.9 8.9 0 0 1-3.8-.8L3 21l1.9-5.2A8.4 8.4 0 0 1 12 3.1a8.4 8.4 0 0 1 9 8.4zM8 10h8M8 14h5",
+        "reply" => "M9 17l-5-5 5-5M4 12h11a5 5 0 0 1 5 5v2",
+        "undo" => "M3 7v6h6M21 17a9 9 0 0 0-15-6.7L3 13",
+        "crop" => "M6 2v14a2 2 0 0 0 2 2h14M18 22V8a2 2 0 0 0-2-2H2",
         _ => "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z",
     };
     rsx! { svg { view_box: "0 0 24 24", path { d: path } } }
@@ -245,11 +253,21 @@ pub fn summary(body: &str, mime: Option<&str>, deleted: bool) -> String {
     }
 }
 
-/// [`summary`] of a whole message, naming a shared song.
+/// [`summary`] of a whole message, naming a shared song. 0.5.0: a sticker is "Sticker"; a
+/// reply to a note is its text (or "Réponse à une note" without text).
 pub fn message_summary(message: &proto::Message) -> String {
+    if message.deleted {
+        return summary("", None, true);
+    }
+    if message.sticker {
+        return "Sticker".into();
+    }
+    if message.note.is_some() && message.body.is_empty() && message.media.is_none() && message.track.is_none() {
+        return "Réponse à une note".into();
+    }
     match &message.track {
-        Some(track) if !message.deleted => format!("🎵 {} — {}", track.title, track.artist),
-        _ => summary(&message.body, message.media.as_ref().map(|m| m.mime.as_str()), message.deleted),
+        Some(track) => format!("🎵 {} — {}", track.title, track.artist),
+        None => summary(&message.body, message.media.as_ref().map(|m| m.mime.as_str()), false),
     }
 }
 

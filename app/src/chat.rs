@@ -121,7 +121,8 @@ pub fn Chat(id: i64) -> Element {
     let mut draft = use_signal(String::new);
     let recording = use_signal(|| false);
     let uploading = use_signal(|| false);
-    let mut viewer = use_signal(|| None::<String>);
+    // Full-screen photo: its URL and its 0.5.0 text/sticker layers.
+    let mut viewer = use_signal(|| None::<(String, Vec<proto::Layer>)>);
     let mut exhausted = use_signal(|| false);
     let mut replying = use_signal(|| None::<Message>);
     let mut editing = use_signal(|| None::<Message>);
@@ -271,7 +272,7 @@ pub fn Chat(id: i64) -> Element {
                 if let Some(media_id) = event.strip_prefix("ok:") {
                     let reply_to = replying.peek().as_ref().map(|m| m.id);
                     replying.set(None);
-                    let message = NewMessage { body: String::new(), media_id: Some(media_id.to_string()), reply_to, track_id: None };
+                    let message = NewMessage { body: String::new(), media_id: Some(media_id.to_string()), reply_to, track_id: None, ..Default::default() };
                     spawn_forever(async move {
                         post_message(ctx, id, message).await;
                     });
@@ -316,9 +317,18 @@ pub fn Chat(id: i64) -> Element {
                             });
                         }
                     }
+                    "reply" => {
+                        let locked = ctx.conversations.peek().iter().any(|c| c.id == id && c.locked);
+                        if locked {
+                            continue;
+                        }
+                        editing.set(None);
+                        replying.set(Some(message));
+                        js::focus_input("composer");
+                    }
                     "tap" => {
                         if let Some(media) = message.media.as_ref().filter(|m| m.mime.starts_with("image/")) {
-                            viewer.set(Some(api::media_url(&media.id)));
+                            viewer.set(Some((api::media_url(&media.id), message.layers.clone())));
                         }
                     }
                     _ => {}
@@ -453,9 +463,17 @@ pub fn Chat(id: i64) -> Element {
                 }
             }
             crate::photos::ComposerPanel { id, panel, replying }
-            if let Some(url) = viewer() {
+            if let Some((url, layers)) = viewer() {
                 div { class: "viewer", onclick: move |_| viewer.set(None),
-                    img { src: "{url}" }
+                    if layers.is_empty() {
+                        img { src: "{url}" }
+                    } else {
+                        // Hugs the photo so the layers line up (contract 0.5.0 §5.2).
+                        div { class: "layered",
+                            img { src: "{url}" }
+                            crate::decor::Layers { layers }
+                        }
+                    }
                     if ctx.desktop {
                         button { class: "viewer-close", title: "Fermer (Échap)", Icon { name: "hangup" } }
                     }

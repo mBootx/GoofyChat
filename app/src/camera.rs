@@ -1,8 +1,17 @@
 //! In-chat camera overlay, Snapchat style (contract 0.4.0 §7.6 and §13.5): tap the shutter
 //! for a photo, hold it for a video (30 s max), then "Envoyer" or "Reprendre". The shot is
 //! sent as a normal media message of the conversation, kept forever.
+//!
+//! 0.5.0 (contract §5): the preview has the decor editor (text, stickers, song); they are
+//! sent with the media as `NewMessage::layers` and `track_id`.
 
-use crate::{chat, screens, ui::Icon, Ctx};
+use crate::{
+    chat,
+    decor::{self, Decor},
+    music, screens,
+    ui::Icon,
+    Ctx,
+};
 use dioxus::core::spawn_forever;
 use dioxus::prelude::*;
 use futures_util::StreamExt;
@@ -11,6 +20,7 @@ use wasm_bindgen::prelude::*;
 
 /// Longest video, as for stories.
 const MAX_VIDEO_MS: f64 = 30_000.0;
+const SHOT_ID: &str = "camera-shot-media";
 
 #[wasm_bindgen(module = "/js/camera.js")]
 extern "C" {
@@ -52,6 +62,9 @@ pub fn Camera(conversation_id: i64) -> Element {
     let mut phase = use_signal(|| Phase::Opening);
     // Upload progress while sending (0..1).
     let mut sending = use_signal(|| None::<f64>);
+    // Text, stickers and song over the shot, and the shot's width / height.
+    let mut decor = use_signal(Decor::default);
+    let mut ratio = use_signal(|| 0.0f64);
     // Phones start with the back camera, computers with the front one.
     let back_first = !ctx.desktop && !*ctx.wide.peek();
     let title = ctx
@@ -104,6 +117,7 @@ pub fn Camera(conversation_id: i64) -> Element {
             return;
         }
         sending.set(Some(0.0));
+        let Decor { layers, track } = decor.peek().clone();
         let (progress, mut ticks) = crate::channel();
         spawn(async move {
             while let Some(value) = ticks.next().await {
@@ -123,7 +137,12 @@ pub fn Camera(conversation_id: i64) -> Element {
                         ctx.close_overlay();
                     }
                     if let Some(media_id) = media_id {
-                        let message = NewMessage { body: String::new(), media_id: Some(media_id), reply_to: None, track_id: None };
+                        let message = NewMessage {
+                            media_id: Some(media_id),
+                            layers,
+                            track_id: track.map(|t| t.id),
+                            ..Default::default()
+                        };
                         chat::post_message(ctx, conversation_id, message).await;
                     }
                 }
@@ -142,7 +161,16 @@ pub fn Camera(conversation_id: i64) -> Element {
             return;
         }
         camera_retake();
+        decor.set(Decor::default());
+        ratio.set(0.0);
+        music::stop("decor:");
         phase.set(Phase::Live);
+    };
+    let mut measure = move || {
+        let r = decor::media_ratio(SHOT_ID);
+        if r > 0.0 {
+            ratio.set(r);
+        }
     };
 
     let flip = move |_| {
@@ -156,18 +184,31 @@ pub fn Camera(conversation_id: i64) -> Element {
     let current = phase();
     let live = matches!(current, Phase::Live | Phase::Recording | Phase::Opening);
     let recording = current == Phase::Recording;
+    let uploading = sending().is_some();
     rsx! {
-        div { class: if recording { "camera recording" } else { "camera" },
+        // The shot's box and the editor's box share `--ratio` (contract 0.5.0 §5.2).
+        div { class: if recording { "camera recording" } else { "camera" }, style: decor::ratio_style(ratio()),
             // Always mounted so the stream survives the preview and "Reprendre".
             video { id: "camera-video", class: if live { "camera-live" } else { "camera-live hidden" },
                 autoplay: true, playsinline: true, muted: true }
             if let Phase::Preview { url, video } = &current {
                 div { class: "camera-shot",
-                    if *video {
-                        video { src: "{url}", autoplay: true, r#loop: true, playsinline: true }
-                    } else {
-                        img { src: "{url}", alt: "" }
+                    div { class: "decor-fit",
+                        div { class: "decor-box",
+                            if *video {
+                                video { id: SHOT_ID, src: "{url}", autoplay: true, r#loop: true, playsinline: true,
+                                    "data-decor-media": "1", onloadedmetadata: move |_| measure() }
+                            } else {
+                                img { id: SHOT_ID, src: "{url}", alt: "", draggable: "false", onload: move |_| measure() }
+                            }
+                            if uploading {
+                                decor::Layers { layers: decor.read().layers.clone() }
+                            }
+                        }
                     }
+                }
+                if !uploading {
+                    decor::DecorEditor { decor }
                 }
             }
             div { class: "camera-top",

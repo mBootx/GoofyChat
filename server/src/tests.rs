@@ -502,6 +502,13 @@ async fn old_databases_are_migrated() {
              sender_id INTEGER NOT NULL, body TEXT NOT NULL DEFAULT '', media_id TEXT, created_at INTEGER NOT NULL);
          CREATE TABLE blocks (user_id INTEGER NOT NULL, blocked_id INTEGER NOT NULL,
              created_at INTEGER NOT NULL, PRIMARY KEY (user_id, blocked_id));
+         CREATE TABLE stories (id INTEGER PRIMARY KEY AUTOINCREMENT, author_id INTEGER NOT NULL,
+             media_id TEXT, poster_id TEXT, source_id INTEGER, is_video INTEGER NOT NULL, state TEXT NOT NULL,
+             compressed INTEGER NOT NULL DEFAULT 0, width INTEGER NOT NULL DEFAULT 0,
+             height INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0,
+             created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+         INSERT INTO stories (author_id, media_id, is_video, state, created_at, expires_at)
+             VALUES (1, NULL, 0, 'archived', 100, 200);
          INSERT INTO users VALUES (1, 'alice', 'Alice', 'h', 100), (2, 'bob', 'Bob', 'h', 100),
              (3, 'carole', 'Carole', 'h', 100), (4, 'dan', 'Dan', 'h', 100);
          INSERT INTO conversations VALUES (10, '', 0, '1:2', 500), (11, '', 0, '1:3', 600), (12, 'G', 1, NULL, 700);
@@ -522,6 +529,14 @@ async fn old_databases_are_migrated() {
         .fetch_all(&db)
         .await
         .unwrap();
+    // 0.5.0 columns and tables.
+    sqlx::query("SELECT sticker, layers, note_quote FROM messages").fetch_all(&db).await.unwrap();
+    let story: (String, Option<String>, Option<i64>) =
+        sqlx::query_as("SELECT layers, track_id, track_duration FROM stories").fetch_one(&db).await.unwrap();
+    assert_eq!(story, (String::new(), None, None), "old stories have no layers and no song");
+    for table in ["stickers", "notes", "layer_media"] {
+        sqlx::query(&format!("SELECT COUNT(*) FROM {table}")).fetch_one(&db).await.unwrap();
+    }
     let pairs: Vec<(i64, i64, i64)> =
         sqlx::query_as("SELECT user_a, user_b, created_at FROM friendships ORDER BY user_a, user_b")
             .fetch_all(&db)
@@ -562,8 +577,11 @@ async fn fake_services() -> String {
     let song = json!({"id": "s1", "title": "Song", "artist": "Artist", "album": "Album", "coverArt": "al-1", "duration": 213});
     let fb_auth = |h: &HeaderMap| h.get("authorization").and_then(|v| v.to_str().ok()) == Some("Bearer a.b.c");
 
-    let (s1, s2, s3) = (song.clone(), song.clone(), song.clone());
+    let (s1, s2, s3, s4) = (song.clone(), song.clone(), song.clone(), song.clone());
     let router = axum::Router::new()
+        .route("/rest/getRandomSongs.view", get(move |q: Q| async move {
+            sub(q).map(|_| ok(json!({"randomSongs": {"song": [s4]}}))).unwrap_or_else(axum::Json)
+        }))
         .route("/rest/ping.view", get(|q: Q| async move { sub(q).map(|_| ok(json!({}))).unwrap_or_else(axum::Json) }))
         .route("/rest/search3.view", get(move |q: Q| async move {
             sub(q).map(|_| ok(json!({"searchResult3": {"song": [s1]}}))).unwrap_or_else(axum::Json)
@@ -673,6 +691,10 @@ async fn goofysound_links_music_and_activity() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(found[0]["title"], "Song");
     let key = found[0]["key"].as_str().unwrap().to_string();
+    assert_eq!(call(&app, "GET", "/api/music/random?size=5", &bob, Value::Null).await.0, StatusCode::FORBIDDEN);
+    let (status, random) = call(&app, "GET", "/api/music/random", &alice, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!((&random[0]["title"], &random[0]["key"]), (&json!("Song"), &found[0]["key"]));
 
     let chat = direct(&app, &alice, bob_id).await.1["id"].clone();
     let (status, sent) = say(&app, &alice, &chat, json!({"body": "", "media_id": null, "track_id": "s1"})).await;
@@ -1003,4 +1025,482 @@ async fn stories_lifecycle_and_worker_api() {
     assert_eq!(call(&app, "DELETE", &format!("/api/stories/{photo_id}"), &alice, Value::Null).await.0, StatusCode::NO_CONTENT);
     let (_, arch) = call(&app, "GET", "/api/stories/archive", &alice, Value::Null).await;
     assert_eq!(arch["stories"], json!([]));
+}
+
+// ---- 0.5.0: stickers, layers, notes ----
+
+/// A test state whose upload limits fit real (small) images and many uploads.
+async fn roomy_state(fake: &str) -> state::AppState {
+    let mut state = app_state("", fake).await;
+    let config = std::sync::Arc::make_mut(&mut state.config);
+    config.max_upload = 200_000;
+    config.user_quota = 100_000_000;
+    config.total_quota = 1_000_000_000;
+    state
+}
+
+fn webp(w: u32, h: u32) -> Vec<u8> {
+    encode(image::RgbaImage::from_pixel(w, h, image::Rgba([250, 20, 90, 128])), image::ImageFormat::WebP)
+}
+
+async fn add_sticker(app: &Router, token: &str, media_id: &Value) -> (StatusCode, Value) {
+    call(app, "POST", "/api/stickers", token, json!({"media_id": media_id})).await
+}
+
+async fn put_note(app: &Router, token: &str, body: Value) -> (StatusCode, Value) {
+    call(app, "PUT", "/api/notes", token, body).await
+}
+
+async fn notes_of(app: &Router, token: &str) -> Vec<Value> {
+    call(app, "GET", "/api/notes", token, Value::Null).await.1.as_array().unwrap().clone()
+}
+
+fn text_layer(text: &str) -> Value {
+    json!({"x": 0.5, "y": 0.2, "scale": 1.0, "rotation": 0.0, "kind": "text", "text": text,
+           "color": "#ffffff", "font": "bebas", "style": "boxed"})
+}
+
+fn sticker_layer(media_id: &Value) -> Value {
+    json!({"x": 0.3, "y": 0.7, "scale": 1.5, "rotation": -12.0, "kind": "sticker", "media_id": media_id})
+}
+
+async fn row_count(state: &state::AppState, sql: &str, bind: i64) -> i64 {
+    sqlx::query_as::<_, (i64,)>(sql).bind(bind).fetch_one(&state.db).await.unwrap().0
+}
+
+/// Makes a media row old enough for the hourly cleanup, then runs it.
+async fn age_and_clean(state: &state::AppState, id: &Value) {
+    sqlx::query("UPDATE media SET created_at = 0 WHERE id = ?")
+        .bind(id.as_str().unwrap())
+        .execute(&state.db)
+        .await
+        .unwrap();
+    crate::media::cleanup(state).await.unwrap();
+}
+
+#[tokio::test]
+async fn sticker_library_and_sticker_messages() {
+    let state = roomy_state("").await;
+    let app = api::router(state.clone());
+    let (alice, alice_id) = account(&app, "alice").await;
+    let (bob, bob_id) = account(&app, "bob").await;
+    let (eve, _) = account(&app, "eve").await;
+    befriend(&app, &alice, alice_id, &bob, "bob").await;
+    let chat = direct(&app, &alice, bob_id).await.1["id"].clone();
+    let mut alice_events = listen(&state, alice_id);
+    let mut bob_events = listen(&state, bob_id);
+
+    // Add an uploaded PNG; adding it again returns the same sticker.
+    let (_, pic) = upload(&app, &alice, "image/png", &png(64, 48)).await;
+    let (status, sticker) = add_sticker(&app, &alice, &pic["id"]).await;
+    assert_eq!(status, StatusCode::OK, "{sticker}");
+    assert_eq!((&sticker["media"]["id"], &sticker["media"]["mime"]), (&pic["id"], &json!("image/png")));
+    assert!(drain(&mut alice_events).iter().any(|e| matches!(e, proto::ServerEvent::Stickers)));
+    let (status, again) = add_sticker(&app, &alice, &pic["id"]).await;
+    assert_eq!((status, &again["id"]), (StatusCode::OK, &sticker["id"]));
+    assert!(drain(&mut alice_events).is_empty(), "nothing changed");
+
+    // Checked by the content: GIF, undecodable, too wide, too heavy are refused.
+    let (_, gif) = upload(&app, &alice, "image/png", &animated_gif()).await;
+    assert_eq!(add_sticker(&app, &alice, &gif["id"]).await.0, StatusCode::BAD_REQUEST);
+    let (_, broken) = upload(&app, &alice, "image/png", b"face").await;
+    assert_eq!(add_sticker(&app, &alice, &broken["id"]).await.0, StatusCode::BAD_REQUEST);
+    let (_, wide) = upload(&app, &alice, "image/png", &png(513, 10)).await;
+    let (status, refused) = add_sticker(&app, &alice, &wide["id"]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused["error"], "Un sticker est une image PNG ou WebP de 512 × 512 pixels et 1 Mo au plus.");
+    let (_, heavy) = upload(&app, &alice, "image/png", &png(8, 8)).await;
+    sqlx::query("UPDATE media SET size = ? WHERE id = ?")
+        .bind(proto::limits::STICKER_BYTES + 1)
+        .bind(heavy["id"].as_str().unwrap())
+        .execute(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(add_sticker(&app, &alice, &heavy["id"]).await.0, StatusCode::BAD_REQUEST);
+    let (_, sound) = upload(&app, &alice, "audio/ogg", b"ogg").await;
+    assert_eq!(add_sticker(&app, &alice, &sound["id"]).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(add_sticker(&app, &alice, &json!("nope")).await.0, StatusCode::BAD_REQUEST);
+
+    // WebP (with transparency) is fine, and a wrong declared type is corrected.
+    let (_, translucent) = upload(&app, &alice, "image/png", &webp(32, 32)).await;
+    let (status, second) = add_sticker(&app, &alice, &translucent["id"]).await;
+    assert_eq!((status, &second["media"]["mime"]), (StatusCode::OK, &json!("image/webp")), "{second}");
+
+    // Somebody else's upload that is shown nowhere cannot be taken.
+    assert_eq!(add_sticker(&app, &bob, &pic["id"]).await.0, StatusCode::BAD_REQUEST);
+
+    let (_, list) = call(&app, "GET", "/api/stickers", &alice, Value::Null).await;
+    let ids: Vec<&Value> = list.as_array().unwrap().iter().map(|s| &s["id"]).collect();
+    assert_eq!(ids, [&sticker["id"], &second["id"]], "oldest first");
+    assert_eq!(call(&app, "GET", "/api/stickers", &bob, Value::Null).await.1, json!([]));
+
+    // Sending a sticker: alone, from one's own library.
+    let send = json!({"body": "", "sticker_id": sticker["id"]});
+    let (status, sent) = say(&app, &alice, &chat, send.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!((&sent["sticker"], &sent["media"]["id"]), (&json!(true), &pic["id"]));
+    assert_eq!(history(&app, &bob, &chat).await[0]["sticker"], true);
+    assert_eq!(say(&app, &bob, &chat, send).await.0, StatusCode::BAD_REQUEST, "not bob's sticker");
+    let with_text = json!({"body": "salut", "sticker_id": sticker["id"]});
+    assert_eq!(say(&app, &alice, &chat, with_text).await.0, StatusCode::BAD_REQUEST);
+    let with_media = json!({"body": "", "media_id": pic["id"], "sticker_id": sticker["id"]});
+    assert_eq!(say(&app, &alice, &chat, with_media).await.0, StatusCode::BAD_REQUEST);
+    let with_layers = json!({"body": "", "sticker_id": sticker["id"], "layers": [text_layer("x")]});
+    assert_eq!(say(&app, &alice, &chat, with_layers).await.0, StatusCode::BAD_REQUEST);
+    let reply = json!({"body": "", "sticker_id": second["id"], "reply_to": sent["id"]});
+    let (status, answer) = say(&app, &alice, &chat, reply).await;
+    assert_eq!((status, &answer["reply"]["id"]), (StatusCode::OK, &sent["id"]));
+    assert_eq!(answer["reply"]["sticker"], true, "a reply to a sticker says so");
+    let edit = format!("/api/messages/{}", sent["id"]);
+    assert_eq!(call(&app, "PUT", &edit, &alice, json!({"body": "texte"})).await.0, StatusCode::BAD_REQUEST);
+    // Stickers are not shared photos.
+    let (_, shared) = call(&app, "GET", &format!("/api/users/{bob_id}/media"), &alice, Value::Null).await;
+    assert_eq!(shared["items"], json!([]));
+
+    // A member saves the sticker of a message; a stranger cannot.
+    drain(&mut bob_events);
+    let (status, saved) = add_sticker(&app, &bob, &pic["id"]).await;
+    assert_eq!((status, &saved["media"]["id"]), (StatusCode::OK, &pic["id"]));
+    assert!(drain(&mut bob_events).iter().any(|e| matches!(e, proto::ServerEvent::Stickers)));
+    assert_eq!(add_sticker(&app, &eve, &pic["id"]).await.0, StatusCode::BAD_REQUEST);
+
+    // Deleting: own stickers only; the image stays while anything still uses it.
+    let mine = format!("/api/stickers/{}", sticker["id"]);
+    assert_eq!(call(&app, "DELETE", &mine, &bob, Value::Null).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&app, "DELETE", &mine, &alice, Value::Null).await.0, StatusCode::NO_CONTENT);
+    assert!(drain(&mut alice_events).iter().any(|e| matches!(e, proto::ServerEvent::Stickers)));
+    assert_eq!(call(&app, "DELETE", &mine, &alice, Value::Null).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(file_status(&app, &pic["id"]).await, StatusCode::OK, "bob's library and the message");
+    assert_eq!(call(&app, "DELETE", &edit, &alice, Value::Null).await.0, StatusCode::NO_CONTENT);
+    let deleted = &history(&app, &bob, &chat).await[0];
+    assert_eq!((&deleted["deleted"], &deleted["sticker"], &deleted["media"]), (&json!(true), &json!(false), &Value::Null));
+    age_and_clean(&state, &pic["id"]).await;
+    assert_eq!(file_status(&app, &pic["id"]).await, StatusCode::OK, "still in bob's library");
+    let theirs = format!("/api/stickers/{}", saved["id"]);
+    assert_eq!(call(&app, "DELETE", &theirs, &bob, Value::Null).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(file_status(&app, &pic["id"]).await, StatusCode::NOT_FOUND, "used by nothing any more");
+
+    // At most 200 stickers.
+    for i in 0..proto::limits::STICKERS - 1 {
+        let id = format!("fake{i}");
+        sqlx::query("INSERT INTO media (id, owner_id, mime, name, size, created_at) VALUES (?, ?, 'image/png', 's', 1, 0)")
+            .bind(&id)
+            .bind(alice_id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO stickers (owner_id, media_id, created_at) VALUES (?, ?, 0)")
+            .bind(alice_id)
+            .bind(&id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+    }
+    let (_, one_more) = upload(&app, &alice, "image/png", &png(10, 10)).await;
+    let (status, refused) = add_sticker(&app, &alice, &one_more["id"]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(refused["error"].as_str().unwrap().contains("200 stickers"));
+}
+
+#[tokio::test]
+async fn layers_over_chat_media() {
+    let state = roomy_state("").await;
+    let app = api::router(state.clone());
+    let (alice, alice_id) = account(&app, "alice").await;
+    let (bob, bob_id) = account(&app, "bob").await;
+    let (eve, _) = account(&app, "eve").await;
+    befriend(&app, &alice, alice_id, &bob, "bob").await;
+    let chat = direct(&app, &alice, bob_id).await.1["id"].clone();
+
+    let (_, photo) = upload(&app, &alice, "image/png", &png(40, 30)).await;
+    let (_, art) = upload(&app, &alice, "image/png", &png(16, 16)).await;
+    let (_, sticker) = add_sticker(&app, &alice, &art["id"]).await;
+    let layers = json!([text_layer("Coucou\ntoi"), sticker_layer(&art["id"])]);
+    let (status, sent) = say(&app, &alice, &chat, json!({"body": "", "media_id": photo["id"], "layers": layers})).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!(sent["layers"], layers);
+    assert_eq!(sent["sticker"], false);
+    assert_eq!(history(&app, &bob, &chat).await[0]["layers"][1]["kind"], "sticker");
+    let linked = "SELECT COUNT(*) FROM layer_media WHERE message_id = ?";
+    assert_eq!(row_count(&state, linked, sent["id"].as_i64().unwrap()).await, 1);
+
+    // Refused: no media, not a photo or video, bad values, unknown or non-sticker images.
+    let only = json!({"body": "x", "layers": [text_layer("x")]});
+    assert_eq!(say(&app, &alice, &chat, only).await.0, StatusCode::BAD_REQUEST);
+    let (_, sound) = upload(&app, &alice, "audio/ogg", b"ogg").await;
+    let on_sound = json!({"body": "", "media_id": sound["id"], "layers": [text_layer("x")]});
+    assert_eq!(say(&app, &alice, &chat, on_sound).await.0, StatusCode::BAD_REQUEST);
+    let mut outside = text_layer("x");
+    outside["x"] = json!(1.5);
+    let (_, photo2) = upload(&app, &alice, "image/png", &png(4, 4)).await;
+    let on = |layers: Value| json!({"body": "", "media_id": photo2["id"], "layers": layers});
+    assert_eq!(say(&app, &alice, &chat, on(json!([outside]))).await.0, StatusCode::BAD_REQUEST);
+    let mut colourless = text_layer("x");
+    colourless["color"] = json!("blue");
+    assert_eq!(say(&app, &alice, &chat, on(json!([colourless]))).await.0, StatusCode::BAD_REQUEST);
+    let many: Vec<Value> = (0..=proto::limits::LAYERS).map(|_| text_layer("x")).collect();
+    assert_eq!(say(&app, &alice, &chat, on(json!(many))).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(say(&app, &alice, &chat, on(json!([sticker_layer(&json!("nope"))]))).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(say(&app, &alice, &chat, on(json!([sticker_layer(&sound["id"])]))).await.0, StatusCode::BAD_REQUEST);
+    // A video takes layers too.
+    let (_, clip) = upload(&app, &alice, "video/mp4", b"mp4").await;
+    let on_video = json!({"body": "", "media_id": clip["id"], "layers": [sticker_layer(&art["id"])]});
+    assert_eq!(say(&app, &alice, &chat, on_video).await.0, StatusCode::OK);
+
+    // A member can save a sticker seen on a layer; a stranger cannot.
+    let (status, saved) = add_sticker(&app, &bob, &art["id"]).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(add_sticker(&app, &eve, &art["id"]).await.0, StatusCode::BAD_REQUEST);
+
+    // Edits keep the layers.
+    let url = format!("/api/messages/{}", sent["id"]);
+    let (status, edited) = call(&app, "PUT", &url, &alice, json!({"body": "légende"})).await;
+    assert_eq!((status, &edited["layers"]), (StatusCode::OK, &layers));
+
+    // Unreadable stored JSON reads as nothing.
+    sqlx::query("UPDATE messages SET layers = 'oops', note_quote = '{' WHERE id = ?")
+        .bind(sent["id"].as_i64().unwrap())
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let shown = history(&app, &bob, &chat).await;
+    let found = shown.as_array().unwrap().iter().find(|m| m["id"] == sent["id"]).unwrap();
+    assert_eq!((&found["layers"], &found["note"]), (&json!([]), &Value::Null));
+    sqlx::query("UPDATE messages SET layers = ?, note_quote = NULL WHERE id = ?")
+        .bind(layers.to_string())
+        .bind(sent["id"].as_i64().unwrap())
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+    // The image of a layer stays while a layer uses it, even out of every library.
+    for (token, id) in [(&alice, &sticker["id"]), (&bob, &saved["id"])] {
+        let url = format!("/api/stickers/{id}");
+        assert_eq!(call(&app, "DELETE", &url, token, Value::Null).await.0, StatusCode::NO_CONTENT);
+    }
+    assert!(crate::media::in_use(&state, art["id"].as_str().unwrap()).await.unwrap());
+    age_and_clean(&state, &art["id"]).await;
+    assert_eq!(file_status(&app, &art["id"]).await, StatusCode::OK);
+    // Deleting the messages frees it.
+    let shown = history(&app, &alice, &chat).await;
+    for m in shown.as_array().unwrap().iter().filter(|m| m["layers"] != json!([])) {
+        let url = format!("/api/messages/{}", m["id"]);
+        assert_eq!(call(&app, "DELETE", &url, &alice, Value::Null).await.0, StatusCode::NO_CONTENT);
+    }
+    assert_eq!(row_count(&state, linked, sent["id"].as_i64().unwrap()).await, 0);
+    assert_eq!(history(&app, &bob, &chat).await[0]["layers"], json!([]));
+    age_and_clean(&state, &art["id"]).await;
+    assert_eq!(file_status(&app, &art["id"]).await, StatusCode::NOT_FOUND);
+    assert_eq!(file_status(&app, &photo["id"]).await, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn notes_replies_and_expiry() {
+    let state = roomy_state("").await;
+    let app = api::router(state.clone());
+    let (alice, alice_id) = account(&app, "alice").await;
+    let (bob, bob_id) = account(&app, "bob").await;
+    let (eve, eve_id) = account(&app, "eve").await;
+    befriend(&app, &alice, alice_id, &bob, "bob").await;
+    let mut bob_events = listen(&state, bob_id);
+    let mut eve_events = listen(&state, eve_id);
+
+    assert_eq!(notes_of(&app, &alice).await, Vec::<Value>::new());
+    let (status, entry) = put_note(&app, &alice, json!({"text": "  Salut\r\ntout le monde  "})).await;
+    assert_eq!(status, StatusCode::OK, "{entry}");
+    assert_eq!((&entry["user"]["id"], &entry["note"]["text"]), (&json!(alice_id), &json!("Salut\ntout le monde")));
+    let note = &entry["note"];
+    let lifetime = note["expires_at"].as_i64().unwrap() - note["created_at"].as_i64().unwrap();
+    assert_eq!(lifetime, proto::limits::NOTE_LIFETIME_MS);
+    assert!(drain(&mut bob_events)
+        .iter()
+        .any(|e| matches!(e, proto::ServerEvent::Note { entry } if entry.user.id == alice_id && entry.note.text.starts_with("Salut"))));
+    assert!(drain(&mut eve_events).is_empty(), "not a friend");
+    assert_eq!(notes_of(&app, &bob).await[0]["user"]["id"], alice_id);
+    assert_eq!(notes_of(&app, &eve).await, Vec::<Value>::new());
+
+    // One's own note comes first, then friends' newest first.
+    put_note(&app, &bob, json!({"text": "Moi"})).await;
+    let order: Vec<Value> = notes_of(&app, &bob).await.iter().map(|e| e["user"]["id"].clone()).collect();
+    assert_eq!(order, [json!(bob_id), json!(alice_id)]);
+    let order: Vec<Value> = notes_of(&app, &alice).await.iter().map(|e| e["user"]["id"].clone()).collect();
+    assert_eq!(order, [json!(alice_id), json!(bob_id)]);
+
+    // Text rules.
+    let (status, refused) = put_note(&app, &alice, json!({"text": "é".repeat(101)})).await;
+    assert_eq!((status, refused["error"].as_str()), (StatusCode::BAD_REQUEST, Some("Une note fait 100 caractères et 3 lignes au plus.")));
+    assert_eq!(put_note(&app, &alice, json!({"text": "é".repeat(100)})).await.0, StatusCode::OK);
+    assert_eq!(put_note(&app, &alice, json!({"text": "a\nb\nc\nd"})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(put_note(&app, &alice, json!({"text": "   "})).await.1["error"], "Note vide.");
+
+    // Attachments: at most one; own sticker; own video, small enough.
+    let (_, art) = upload(&app, &alice, "image/png", &png(16, 16)).await;
+    let (_, sticker) = add_sticker(&app, &alice, &art["id"]).await;
+    let (_, clip) = upload(&app, &alice, "video/webm", b"webm-video").await;
+    let (_, photo) = upload(&app, &alice, "image/png", &png(4, 4)).await;
+    let (_, bobs_clip) = upload(&app, &bob, "video/mp4", b"mp4").await;
+    let two = json!({"text": "", "sticker_id": sticker["id"], "video_media_id": clip["id"]});
+    assert_eq!(put_note(&app, &alice, two).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(put_note(&app, &bob, json!({"text": "", "sticker_id": sticker["id"]})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(put_note(&app, &alice, json!({"text": "", "video_media_id": photo["id"]})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(put_note(&app, &alice, json!({"text": "", "video_media_id": bobs_clip["id"]})).await.0, StatusCode::BAD_REQUEST);
+    let (_, huge) = upload(&app, &alice, "video/mp4", b"huge").await;
+    sqlx::query("UPDATE media SET size = ? WHERE id = ?")
+        .bind(proto::limits::NOTE_VIDEO_BYTES + 1)
+        .bind(huge["id"].as_str().unwrap())
+        .execute(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(put_note(&app, &alice, json!({"text": "", "video_media_id": huge["id"]})).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+    // The fake size would eat the quota of the uploads below.
+    sqlx::query("UPDATE media SET size = 4 WHERE id = ?").bind(huge["id"].as_str().unwrap()).execute(&state.db).await.unwrap();
+
+    let (status, entry) = put_note(&app, &alice, json!({"text": "", "sticker_id": sticker["id"]})).await;
+    assert_eq!(status, StatusCode::OK, "{entry}");
+    assert_eq!((&entry["note"]["sticker"]["id"], &entry["note"]["video"]), (&art["id"], &Value::Null));
+    // Friends may save the sticker of a live note; strangers may not.
+    assert_eq!(add_sticker(&app, &bob, &art["id"]).await.0, StatusCode::OK);
+    assert_eq!(add_sticker(&app, &eve, &art["id"]).await.0, StatusCode::BAD_REQUEST);
+
+    // A video replaces the sticker; a text-only note then drops the video file.
+    let (status, entry) = put_note(&app, &alice, json!({"text": "Regarde", "video_media_id": clip["id"]})).await;
+    assert_eq!(status, StatusCode::OK, "{entry}");
+    assert_eq!((&entry["note"]["video"]["id"], &entry["note"]["sticker"]), (&clip["id"], &Value::Null));
+    assert_eq!(file_status(&app, &art["id"]).await, StatusCode::OK, "still a sticker");
+    let (status, entry) = put_note(&app, &alice, json!({"text": "Fini"})).await;
+    assert_eq!((status, &entry["note"]["video"]), (StatusCode::OK, &Value::Null));
+    assert_eq!(file_status(&app, &clip["id"]).await, StatusCode::NOT_FOUND);
+
+    // Replying to a friend's note, in their one-to-one conversation.
+    let chat = direct(&app, &bob, alice_id).await.1["id"].clone();
+    let (status, sent) = say(&app, &bob, &chat, json!({"body": "Trop bien", "note_user_id": alice_id})).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let quote = json!({"user_id": alice_id, "text": "Fini", "track": null, "sticker": false, "video": false});
+    assert_eq!(sent["note"], quote);
+    assert_eq!(history(&app, &alice, &chat).await[0]["note"], quote);
+    let url = format!("/api/messages/{}", sent["id"]);
+    assert_eq!(call(&app, "PUT", &url, &bob, json!({"body": "Génial"})).await.1["note"], quote, "kept by edits");
+    let group = call(&app, "POST", "/api/conversations", &alice, json!({"member_ids": [bob_id], "name": "G"})).await.1["id"].clone();
+    let in_group = json!({"body": "ok", "note_user_id": alice_id});
+    assert_eq!(say(&app, &bob, &group, in_group).await.0, StatusCode::BAD_REQUEST);
+    let own = json!({"body": "moi", "note_user_id": alice_id});
+    assert_eq!(say(&app, &alice, &chat, own).await.0, StatusCode::BAD_REQUEST);
+    let no_note = json!({"body": "eve ?", "note_user_id": eve_id});
+    assert_eq!(say(&app, &bob, &chat, no_note).await.0, StatusCode::BAD_REQUEST);
+    let with_sticker = json!({"body": "", "sticker_id": sticker["id"], "note_user_id": bob_id});
+    let (status, sticker_reply) = say(&app, &alice, &chat, with_sticker).await;
+    assert_eq!((status, &sticker_reply["note"]["text"]), (StatusCode::OK, &json!("Moi")));
+
+    // Deleting tells friends; a gone note cannot be answered.
+    drain(&mut bob_events);
+    assert_eq!(call(&app, "DELETE", "/api/notes", &alice, Value::Null).await.0, StatusCode::NO_CONTENT);
+    assert!(drain(&mut bob_events)
+        .iter()
+        .any(|e| matches!(e, proto::ServerEvent::NoteGone { user_id } if *user_id == alice_id)));
+    assert_eq!(call(&app, "DELETE", "/api/notes", &alice, Value::Null).await.0, StatusCode::NO_CONTENT);
+    let late = json!({"body": "trop tard", "note_user_id": alice_id});
+    assert_eq!(say(&app, &bob, &chat, late).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(notes_of(&app, &bob).await.len(), 1, "only bob's");
+
+    // Expiry: the expire loop deletes the row, without an event.
+    let (_, clip2) = upload(&app, &alice, "video/mp4", b"short").await;
+    let (_, entry) = put_note(&app, &alice, json!({"text": "Vite", "video_media_id": clip2["id"]})).await;
+    drain(&mut bob_events);
+    crate::stories::expire(&state, entry["note"]["expires_at"].as_i64().unwrap()).await.unwrap();
+    assert_eq!(row_count(&state, "SELECT COUNT(*) FROM notes WHERE user_id >= ?", 0).await, 0);
+    assert!(drain(&mut bob_events).is_empty());
+    assert_eq!(notes_of(&app, &bob).await, Vec::<Value>::new());
+    assert_eq!(file_status(&app, &clip2["id"]).await, StatusCode::NOT_FOUND);
+
+    // Blocking hides notes both ways.
+    put_note(&app, &alice, json!({"text": "Revenu"})).await;
+    assert_eq!(notes_of(&app, &bob).await.len(), 1);
+    call(&app, "PUT", &format!("/api/blocks/{alice_id}"), &bob, Value::Null).await;
+    assert_eq!(notes_of(&app, &bob).await, Vec::<Value>::new());
+
+    // At most 30 notes a day.
+    let (dan, _) = account(&app, "dan").await;
+    for i in 0..30 {
+        assert_eq!(put_note(&app, &dan, json!({"text": format!("n{i}")})).await.0, StatusCode::OK);
+    }
+    assert_eq!(put_note(&app, &dan, json!({"text": "encore"})).await.0, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn songs_and_layers_on_media_stories_and_notes() {
+    let state = roomy_state(&fake_services().await).await;
+    let app = api::router(state.clone());
+    let (alice, alice_id) = account(&app, "alice").await;
+    let (bob, bob_id) = account(&app, "bob").await;
+    let (eve, _) = account(&app, "eve").await;
+    befriend(&app, &alice, alice_id, &bob, "bob").await;
+    let link = json!({"username": "alice", "password": "pw"});
+    assert_eq!(call(&app, "POST", "/api/links/navidrome", &alice, link).await.0, StatusCode::OK);
+    let chat = direct(&app, &alice, bob_id).await.1["id"].clone();
+
+    // A photo with a song: both kept; its caption stays editable.
+    let (_, pic) = upload(&app, &alice, "image/png", &png(12, 12)).await;
+    let (status, sent) = say(&app, &alice, &chat, json!({"body": "Vacances", "media_id": pic["id"], "track_id": "s1"})).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!((&sent["media"]["id"], &sent["track"]["title"]), (&pic["id"], &json!("Song")));
+    let url = format!("/api/messages/{}", sent["id"]);
+    let (status, edited) = call(&app, "PUT", &url, &alice, json!({"body": "Vacances !"})).await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert_eq!((&edited["track"]["title"], &edited["media"]["id"]), (&json!("Song"), &pic["id"]));
+    let (_, song) = say(&app, &alice, &chat, json!({"body": "", "track_id": "s1"})).await;
+    let url = format!("/api/messages/{}", song["id"]);
+    assert_eq!(call(&app, "PUT", &url, &alice, json!({"body": "x"})).await.0, StatusCode::BAD_REQUEST);
+
+    // A story with layers and a song.
+    let (_, art) = upload(&app, &alice, "image/png", &png(16, 16)).await;
+    assert_eq!(add_sticker(&app, &alice, &art["id"]).await.0, StatusCode::OK);
+    let (_, photo) = upload(&app, &alice, "image/png", &png(20, 30)).await;
+    let layers = json!([text_layer("Coucou"), sticker_layer(&art["id"])]);
+    let mut outside = text_layer("x");
+    outside["scale"] = json!(7.0);
+    let bad_layers = json!({"media_id": photo["id"], "layers": [outside]});
+    assert_eq!(call(&app, "POST", "/api/stories", &alice, bad_layers).await.0, StatusCode::BAD_REQUEST);
+    let bad_sticker = json!({"media_id": photo["id"], "layers": [sticker_layer(&json!("nope"))]});
+    assert_eq!(call(&app, "POST", "/api/stories", &alice, bad_sticker).await.0, StatusCode::BAD_REQUEST);
+    let unknown = json!({"media_id": photo["id"], "track_id": "zz"});
+    assert_eq!(call(&app, "POST", "/api/stories", &alice, unknown).await.0, StatusCode::NOT_FOUND);
+    let (_, bobs) = upload(&app, &bob, "image/png", &png(20, 30)).await;
+    let unlinked = json!({"media_id": bobs["id"], "track_id": "s1"});
+    assert_eq!(call(&app, "POST", "/api/stories", &bob, unlinked).await.0, StatusCode::FORBIDDEN);
+    let new = json!({"media_id": photo["id"], "layers": layers, "track_id": "s1"});
+    let (status, story) = call(&app, "POST", "/api/stories", &alice, new).await;
+    assert_eq!(status, StatusCode::OK, "{story}");
+    assert_eq!((&story["layers"], &story["track"]["title"]), (&layers, &json!("Song")));
+    assert_eq!(story["track"]["key"], json!(crate::music::track_key(&state, "s1")));
+    let (_, reels) = call(&app, "GET", "/api/stories", &bob, Value::Null).await;
+    let seen = &reels[0]["stories"][0];
+    assert_eq!((&seen["layers"], &seen["track"]["artist"]), (&layers, &json!("Artist")));
+    let story_id = story["id"].as_i64().unwrap();
+    assert_eq!(row_count(&state, "SELECT COUNT(*) FROM layer_media WHERE story_id = ?", story_id).await, 1);
+
+    // Friends may save a sticker of a live story; strangers may not.
+    let (status, saved) = add_sticker(&app, &bob, &art["id"]).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(add_sticker(&app, &eve, &art["id"]).await.0, StatusCode::BAD_REQUEST);
+
+    // A reshare from the archive brings the layers and the song along.
+    crate::stories::expire(&state, story["expires_at"].as_i64().unwrap() + 1).await.unwrap();
+    let (status, reshared) = call(&app, "POST", &format!("/api/stories/{story_id}/reshare"), &alice, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{reshared}");
+    assert_eq!((&reshared["layers"], &reshared["track"]["id"]), (&layers, &json!("s1")));
+    let reshare_id = reshared["id"].as_i64().unwrap();
+    assert_eq!(row_count(&state, "SELECT COUNT(*) FROM layer_media WHERE story_id = ?", reshare_id).await, 1);
+    let (_, arch) = call(&app, "GET", "/api/stories/archive", &alice, Value::Null).await;
+    assert_eq!(arch["stories"][0]["track"]["title"], "Song");
+
+    // A note with a song, and a reply quoting it.
+    let (status, entry) = put_note(&app, &alice, json!({"text": "", "track_id": "s1"})).await;
+    assert_eq!(status, StatusCode::OK, "{entry}");
+    assert_eq!((&entry["note"]["track"]["title"], &entry["note"]["text"]), (&json!("Song"), &json!("")));
+    assert_eq!(put_note(&app, &alice, json!({"text": "", "track_id": "zz"})).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(put_note(&app, &bob, json!({"text": "", "track_id": "s1"})).await.0, StatusCode::FORBIDDEN);
+    let (status, reply) = say(&app, &bob, &chat, json!({"body": "J'adore", "note_user_id": alice_id})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["note"]["track"], "Song — Artist");
+    assert_eq!(notes_of(&app, &bob).await[0]["note"]["track"]["key"], json!(crate::music::track_key(&state, "s1")));
 }

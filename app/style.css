@@ -99,6 +99,9 @@ h3 { font-size: 15px; margin-top: 14px; }
 
 .viewer { position: fixed; inset: 0; z-index: 20; background: #000e; display: grid; place-items: center; animation: fade var(--dur-fast) var(--ease-out); }
 .viewer img { max-width: 100%; max-height: 100%; }
+/* 0.5.0: a photo with text/sticker layers; the box hugs the photo so the layers line up. */
+.viewer .layered { position: relative; display: inline-block; }
+.viewer .layered img { display: block; max-width: 100vw; max-height: 100vh; }
 .toast { position: fixed; left: 16px; right: 16px; bottom: 90px; z-index: 40; background: var(--toast-bg, #222); color: var(--toast-fg, #fff); padding: 12px 16px; border-radius: 12px; text-align: center;
   animation: toast-in var(--dur-base) var(--ease-out); }
 @keyframes toast-in { from { opacity: 0; transform: translateY(calc(-12px * var(--move))); } }

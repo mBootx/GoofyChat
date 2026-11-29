@@ -7,7 +7,9 @@
 //! `StoryViewer` then browses the archive instead of the reels.
 
 use crate::{
-    api, js,
+    api,
+    decor::{self, Decor},
+    js, music,
     ui::{Icon, Name, UserAvatar},
     Ctx, Overlay,
 };
@@ -29,8 +31,9 @@ extern "C" {
     #[wasm_bindgen(catch, js_name = storyShoot)]
     async fn shoot() -> Result<JsValue, JsValue>;
     /// `on_tick` receives the elapsed ms, then "end" when it stopped by itself.
+    /// Asks for the microphone, then records; resolves to false when closed meanwhile.
     #[wasm_bindgen(catch, js_name = storyRecordStart)]
-    fn record_start(max_ms: f64, on_tick: &JsValue) -> Result<(), JsValue>;
+    async fn record_start(max_ms: f64, on_tick: &JsValue) -> Result<JsValue, JsValue>;
     /// Object URL of the video, "" when the hold was too short for a video.
     #[wasm_bindgen(catch, js_name = storyRecordStop)]
     async fn record_stop() -> Result<JsValue, JsValue>;
@@ -46,8 +49,12 @@ extern "C" {
     fn discard();
     #[wasm_bindgen(js_name = storyCameraClose)]
     fn camera_close();
+    /// Plays the live camera again (the decor song may have paused it).
+    #[wasm_bindgen(js_name = storyCameraResume)]
+    fn camera_resume();
+    /// `with_music`: the story has a song, the video plays muted beside it.
     #[wasm_bindgen(js_name = storyVideoStart)]
-    fn video_start(id: &str);
+    fn video_start(id: &str, with_music: bool);
     #[wasm_bindgen(js_name = storyVideoPaused)]
     fn video_paused(id: &str, paused: bool);
     #[wasm_bindgen(js_name = storyVibrate)]
@@ -57,7 +64,9 @@ extern "C" {
 const CAM_ID: &str = "story-cam";
 const FILE_ID: &str = "story-file";
 const VIDEO_ID: &str = "story-video";
+const PHOTO_ID: &str = "story-photo";
 const PREVIEW_ID: &str = "story-preview";
+const PREVIEW_PHOTO_ID: &str = "story-preview-photo";
 
 // ---- state ----
 
@@ -283,72 +292,9 @@ fn me(ctx: Ctx) -> Option<User> {
     ctx.session.peek().as_ref().map(|s| s.user.clone())
 }
 
-// ---- row and recent stories ----
-
-/// The row of bubbles on the home: own "Ta story" (with "+"), then friends' reels.
-#[component]
-pub fn StoriesRow() -> Element {
-    let ctx = use_context::<Ctx>();
-    let Some(user) = ctx.session.read().as_ref().map(|s| s.user.clone()) else {
-        return rsx! {};
-    };
-    let my_id = user.id;
-    let reels = ctx.stories.read().clone();
-    let own = reels.iter().find(|r| r.user.id == my_id);
-    let has_own = own.is_some_and(|r| !r.stories.is_empty());
-    let ring = match own {
-        Some(r) if r.stories.iter().any(|s| s.state == StoryState::Live) => "story-ring own",
-        Some(r) if !r.stories.is_empty() => "story-ring pending",
-        _ => "story-ring none",
-    };
-    let friends: Vec<StoryReel> = reels.iter().filter(|r| r.user.id != my_id).cloned().collect();
-    let alone = friends.is_empty();
-    rsx! {
-        div { class: "stories-row",
-            div { class: "story-bubble",
-                button { class: "story-open",
-                    title: if has_own { "Voir ma story" } else { "Ajouter une story" },
-                    onclick: move |_| {
-                        if has_own {
-                            ctx.open_overlay(Overlay::Stories { user_id: my_id });
-                        } else {
-                            ctx.open_overlay(Overlay::StoryComposer);
-                        }
-                    },
-                    div { class: ring, UserAvatar { user } }
-                    span { class: "story-label", "Ta story" }
-                }
-                button { class: "story-add", title: "Ajouter une story",
-                    onclick: move |_| ctx.open_overlay(Overlay::StoryComposer),
-                    Icon { name: "plus" }
-                }
-            }
-            for reel in friends {
-                ReelBubble { key: "{reel.user.id}", reel }
-            }
-            if alone {
-                p { class: "stories-hint", "Les stories de vos amis s'afficheront ici pendant 24 h." }
-            }
-        }
-    }
-}
-
-#[component]
-fn ReelBubble(reel: StoryReel) -> Element {
-    let ctx = use_context::<Ctx>();
-    let user_id = reel.user.id;
-    rsx! {
-        div { class: "story-bubble",
-            button { class: "story-open", title: "Story de {reel.user.display_name}",
-                onclick: move |_| ctx.open_overlay(Overlay::Stories { user_id }),
-                div { class: if reel.unseen { "story-ring unseen" } else { "story-ring seen" },
-                    UserAvatar { user: reel.user.clone() }
-                }
-                span { class: "story-label", Name { user: reel.user.clone() } }
-            }
-        }
-    }
-}
+// ---- recent stories ----
+// (The home row of bubbles is `home::FriendsRow` since 0.5.0; it reuses the
+// `.stories-row` / `.story-*` classes of stories.css.)
 
 /// Friends' reels with live stories, newest first, as tiles (activity page and pane).
 /// Renders nothing when there are none, so the caller can show its own empty state.
@@ -902,6 +848,32 @@ fn Stage(
         }
     };
     let media_key = format!("{}-{}-{:?}", story.id, nonce, story.state);
+
+    // The story's song plays while it shows and pauses with it (hold, menus, loading);
+    // another story or closing the viewer stops it. A replayed story restarts its song.
+    let slot = format!("story:{}", story.id);
+    let song = story.track.clone().filter(|_| ready);
+    let mut song_nonce = use_signal(|| u32::MAX);
+    use_effect(use_reactive!(|slot, song, paused, nonce| {
+        match &song {
+            Some(track) if !paused => {
+                if *song_nonce.peek() != nonce {
+                    music::stop("story:");
+                    song_nonce.set(nonce);
+                }
+                music::play(&slot, track);
+            }
+            Some(_) => {
+                if music::PLAYER.peek().slot == slot {
+                    music::pause();
+                }
+            }
+            None => music::stop("story:"),
+        }
+    }));
+    use_drop(|| music::stop("story:"));
+    let chip = story.track.clone();
+
     rsx! {
         div { class: if holding { "story-viewer holding" } else { "story-viewer" },
             oncontextmenu: move |e| e.prevent_default(),
@@ -917,6 +889,18 @@ fn Stage(
                     }
                     {tools}
                     button { class: "icon story-close", title: "Fermer", onclick: move |_| player.close(), Icon { name: "hangup" } }
+                }
+                if let Some(track) = chip {
+                    div { class: "story-music", title: "{track.title} · {track.artist}",
+                        music::Cover { track: track.clone(), size: 64 }
+                        span { class: "story-music-text",
+                            b { "{track.title}" }
+                            if !track.artist.is_empty() {
+                                span { " · {track.artist}" }
+                            }
+                        }
+                        music::Eq { paused }
+                    }
                 }
                 div { class: "story-zone prev",
                     onpointerdown: move |e| player.down(e.client_coordinates().y),
@@ -957,6 +941,8 @@ fn Bars(count: usize, current: usize, ms: i64, paused: bool, on_end: EventHandle
 
 #[component]
 fn StoryMedia(story: Story, buffering: Signal<bool>, broken: Signal<bool>, on_ended: EventHandler<()>) -> Element {
+    // The media box (contract 0.5.0 §5.2): known dimensions first, then the loaded media's.
+    let mut ratio = use_signal(|| decor::ratio_of(story.width, story.height));
     if story.state == StoryState::Processing {
         return rsx! {
             div { class: "story-placeholder",
@@ -987,23 +973,46 @@ fn StoryMedia(story: Story, buffering: Signal<bool>, broken: Signal<bool>, on_en
         broken.set(true);
         buffering.set(false);
     };
-    if story.is_video {
-        let poster = if story.has_poster { poster_url(&story) } else { String::new() };
-        rsx! {
-            video { id: VIDEO_ID, class: "story-media", src, poster, preload: "auto",
-                "playsinline": "true", "webkit-playsinline": "true",
-                onmounted: move |_| video_start(VIDEO_ID),
-                onplaying: move |_| buffering.set(false),
-                onwaiting: move |_| buffering.set(true),
-                onended: move |_| on_ended.call(()),
-                onerror: fail,
-            }
+    let mut measure = move |id: &str| {
+        let r = decor::media_ratio(id);
+        if r > 0.0 && (r - *ratio.peek()).abs() > 1e-4 {
+            ratio.set(r);
         }
-    } else {
-        rsx! {
-            img { class: "story-media", src, alt: "", draggable: "false",
-                onload: move |_| buffering.set(false),
-                onerror: fail,
+    };
+    // A blurred copy fills the bars beside a photo or video that is not 9:16.
+    let ambient = thumb_url(&story).map(|url| format!("background-image: url(\"{url}\")"));
+    let layers = story.layers.clone();
+    let show_layers = !layers.is_empty() && ratio() > 0.0;
+    let with_music = story.track.is_some();
+    let poster = if story.is_video && story.has_poster { poster_url(&story) } else { String::new() };
+    rsx! {
+        if let Some(style) = ambient {
+            div { class: "story-ambient", style }
+        }
+        div { class: "decor-fit", style: decor::ratio_style(ratio()),
+            div { class: "decor-box",
+                if story.is_video {
+                    video { id: VIDEO_ID, class: "story-media", src, poster, preload: "auto",
+                        "playsinline": "true", "webkit-playsinline": "true",
+                        onmounted: move |_| video_start(VIDEO_ID, with_music),
+                        onloadedmetadata: move |_| measure(VIDEO_ID),
+                        onplaying: move |_| buffering.set(false),
+                        onwaiting: move |_| buffering.set(true),
+                        onended: move |_| on_ended.call(()),
+                        onerror: fail,
+                    }
+                } else {
+                    img { id: PHOTO_ID, class: "story-media", src, alt: "", draggable: "false",
+                        onload: move |_| {
+                            buffering.set(false);
+                            measure(PHOTO_ID);
+                        },
+                        onerror: fail,
+                    }
+                }
+                if show_layers {
+                    decor::Layers { layers }
+                }
             }
         }
     }
@@ -1055,6 +1064,10 @@ struct Composer {
     press_gen: Signal<u32>,
     /// Upload fraction while publishing.
     progress: Signal<Option<f64>>,
+    /// Text, stickers and song over the preview (contract 0.5.0 §5).
+    decor: Signal<Decor>,
+    /// Width / height of the previewed photo or video, 0 until loaded.
+    ratio: Signal<f64>,
 }
 
 impl Composer {
@@ -1115,17 +1128,29 @@ impl Composer {
     }
 
     fn start_recording(mut self) {
-        let (callback, mut ticks) = crate::channel();
-        // A little under the limit, so the server never sees more than 30 s.
-        if let Err(e) = record_start((limits::STORY_VIDEO_MS - 200) as f64, &callback) {
-            self.pressing.set(false);
-            self.ctx.notify(reason(e, "Enregistrement impossible."));
-            return;
-        }
-        vibrate(12.0);
-        self.rec_ms.set(0);
-        self.recording.set(true);
+        let n = *self.press_gen.peek();
         spawn(async move {
+            let (callback, mut ticks) = crate::channel();
+            // A little under the limit, so the server never sees more than 30 s.
+            let started = record_start((limits::STORY_VIDEO_MS - 200) as f64, &callback).await;
+            match started {
+                Err(e) => {
+                    self.pressing.set(false);
+                    self.ctx.notify(reason(e, "Enregistrement impossible."));
+                    return;
+                }
+                Ok(v) if !v.as_bool().unwrap_or(false) => return,
+                Ok(_) => {}
+            }
+            if !*self.pressing.peek() || *self.press_gen.peek() != n {
+                // Released while the microphone was being acquired: `up` already took a
+                // photo, so end the recorder (stops the microphone) and drop the clip.
+                let _ = record_stop().await;
+                return;
+            }
+            vibrate(12.0);
+            self.rec_ms.set(0);
+            self.recording.set(true);
             while let Some(tick) = ticks.next().await {
                 if !*self.recording.peek() {
                     break;
@@ -1193,6 +1218,18 @@ impl Composer {
         }
         discard();
         self.shot.set(Shot::None);
+        self.decor.set(Decor::default());
+        self.ratio.set(0.0);
+        music::stop("decor:");
+        camera_resume();
+    }
+
+    /// The preview loaded: its box takes the media's ratio.
+    fn measure(mut self, id: &str) {
+        let r = decor::media_ratio(id);
+        if r > 0.0 {
+            self.ratio.set(r);
+        }
     }
 
     fn publish(mut self) {
@@ -1200,6 +1237,7 @@ impl Composer {
             return;
         }
         let video = matches!(*self.shot.peek(), Shot::Video(_));
+        let decor = self.decor.peek().clone();
         self.progress.set(Some(0.0));
         let (callback, mut fractions) = crate::channel();
         let mut progress = self.progress;
@@ -1223,7 +1261,8 @@ impl Composer {
                     return;
                 }
             };
-            match api::post::<_, Story>(&ctx.token(), "/api/stories", &NewStory { media_id }).await {
+            let story = NewStory { media_id, layers: decor.layers, track_id: decor.track.map(|t| t.id) };
+            match api::post::<_, Story>(&ctx.token(), "/api/stories", &story).await {
                 Ok(story) => {
                     if let Some(user) = me(ctx) {
                         on_story(ctx, story, user);
@@ -1258,6 +1297,8 @@ pub fn StoryComposer() -> Element {
         pressing: Signal::new(false),
         press_gen: Signal::new(0),
         progress: Signal::new(None),
+        decor: Signal::new(Decor::default()),
+        ratio: Signal::new(0.0),
     });
     use_drop(camera_close);
 
@@ -1267,6 +1308,7 @@ pub fn StoryComposer() -> Element {
     let rec_ms = *comp.rec_ms.read();
     let progress = *comp.progress.read();
     let mirror = *comp.mirror.read();
+    let ratio = *comp.ratio.read();
     let ready = cam == Cam::Ready;
     let pct = (progress.unwrap_or(0.0) * 100.0).round().clamp(0.0, 100.0);
 
@@ -1325,21 +1367,35 @@ pub fn StoryComposer() -> Element {
             input { id: FILE_ID, class: "hidden", r#type: "file", accept: "image/*,video/*",
                 onchange: move |_| comp.picked() }
             if shot != Shot::None {
-                div { class: "story-preview",
+                // The media and the editor share the stage's ratio, so their boxes match.
+                div { class: "story-preview", style: decor::ratio_style(ratio),
+                    div { class: "decor-fit",
+                        div { class: "decor-box",
+                            match shot {
+                                Shot::Video(url) => rsx! {
+                                    video { id: PREVIEW_ID, class: "story-media", src: url, "loop": "true",
+                                        "playsinline": "true", "webkit-playsinline": "true", "data-decor-media": "1",
+                                        onmounted: move |_| video_start(PREVIEW_ID, false),
+                                        onloadedmetadata: move |_| comp.measure(PREVIEW_ID),
+                                    }
+                                },
+                                Shot::Photo(url) => rsx! {
+                                    img { id: PREVIEW_PHOTO_ID, class: "story-media", src: url, alt: "", draggable: "false",
+                                        onload: move |_| comp.measure(PREVIEW_PHOTO_ID),
+                                    }
+                                },
+                                Shot::None => rsx! {},
+                            }
+                            if progress.is_some() {
+                                decor::Layers { layers: comp.decor.read().layers.clone() }
+                            }
+                        }
+                    }
                     if progress.is_none() {
+                        decor::DecorEditor { decor: comp.decor }
                         div { class: "preview-top",
                             button { class: "icon", title: "Fermer", onclick: move |_| ctx.close_overlay(), Icon { name: "hangup" } }
                         }
-                    }
-                    match shot {
-                        Shot::Video(url) => rsx! {
-                            video { id: PREVIEW_ID, class: "story-media", src: url, "loop": "true",
-                                "playsinline": "true", "webkit-playsinline": "true",
-                                onmounted: move |_| video_start(PREVIEW_ID),
-                            }
-                        },
-                        Shot::Photo(url) => rsx! { img { class: "story-media", src: url, alt: "" } },
-                        Shot::None => rsx! {},
                     }
                     div { class: "preview-bottom",
                         if progress.is_some() {

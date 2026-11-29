@@ -4,8 +4,9 @@ use crate::{
     api::{is_blocked, require_member},
     auth::{now_ms, Auth},
     error::{bad, not_found, Error, Result},
-    friends, media, mentions, music,
+    friends, media, mentions, music, notes,
     state::AppState,
+    stickers,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -40,12 +41,16 @@ struct MessageRow {
     reply_body: Option<String>,
     reply_mime: Option<String>,
     reply_deleted: Option<bool>,
+    reply_sticker: Option<bool>,
     track_id: Option<String>,
     track_title: Option<String>,
     track_artist: Option<String>,
     track_album: Option<String>,
     track_duration: Option<i64>,
     track_cover: Option<bool>,
+    sticker: bool,
+    layers: String,
+    note_quote: Option<String>,
 }
 
 /// Builds the message; the state signs the track key.
@@ -77,6 +82,7 @@ impl From<MessageRow> for Message {
             sender_name: r.reply_sender.unwrap_or_default(),
             body: r.reply_body.unwrap_or_default().chars().take(120).collect(),
             mime: r.reply_mime,
+            sticker: r.reply_sticker.unwrap_or(false),
         });
         Message {
             id: r.id,
@@ -99,6 +105,9 @@ impl From<MessageRow> for Message {
             track: None,
             edited_at: r.edited_at,
             mentions: vec![],
+            sticker: r.sticker,
+            layers: stickers::parse_layers(&r.layers),
+            note: r.note_quote.and_then(|json| serde_json::from_str(&json).ok()),
         }
     }
 }
@@ -108,7 +117,9 @@ const SELECT: &str = "SELECT m.id, m.conversation_id, m.body, m.created_at, m.de
     f.id AS media_id, f.mime, f.name, f.size,
     m.reply_to, ru.display_name AS reply_sender, r.body AS reply_body,
     rf.mime AS reply_mime, r.deleted AS reply_deleted,
-    m.track_id, m.track_title, m.track_artist, m.track_album, m.track_duration, m.track_cover
+    r.sticker AS reply_sticker,
+    m.track_id, m.track_title, m.track_artist, m.track_album, m.track_duration, m.track_cover,
+    m.sticker, m.layers, m.note_quote
     FROM messages m JOIN users u ON u.id = m.sender_id
     LEFT JOIN media f ON f.id = m.media_id
     LEFT JOIN messages r ON r.id = m.reply_to
@@ -243,7 +254,14 @@ pub async fn send(
     let members = require_member(&state, id, user.id).await?;
     require_open(&state, id, &members, user.id).await?;
     let body = input.body.trim().to_string();
-    if body.is_empty() && input.media_id.is_none() && input.track_id.is_none() {
+    // A sticker comes alone, from the sender's library.
+    let sticker = input.sticker_id.is_some();
+    if sticker
+        && (!body.is_empty() || input.media_id.is_some() || input.track_id.is_some() || !input.layers.is_empty())
+    {
+        return Err(bad("Un sticker s'envoie seul."));
+    }
+    if body.is_empty() && input.media_id.is_none() && input.track_id.is_none() && !sticker {
         return Err(bad("Message vide."));
     }
     if body.chars().count() > 4000 {
@@ -254,15 +272,31 @@ pub async fn send(
     {
         return Err(slow_down());
     }
-    if let Some(media_id) = &input.media_id {
+    let mut media_id = input.media_id.clone();
+    if let Some(sticker_id) = input.sticker_id {
+        let media = stickers::own_sticker(&state, user.id, sticker_id)
+            .await?
+            .ok_or_else(|| bad("Sticker introuvable."))?;
+        media_id = Some(media.id);
+    } else if let Some(media_id) = &input.media_id {
         // Only the uploader may attach a file.
-        sqlx::query("SELECT 1 FROM media WHERE id = ? AND owner_id = ?")
+        let (mime,): (String,) = sqlx::query_as("SELECT mime FROM media WHERE id = ? AND owner_id = ?")
             .bind(media_id)
             .bind(user.id)
             .fetch_optional(&state.db)
             .await?
             .ok_or_else(|| bad("Fichier introuvable."))?;
+        if !input.layers.is_empty() && !(mime.starts_with("image/") || mime.starts_with("video/")) {
+            return Err(bad("Le texte et les stickers vont sur une photo ou une vidéo."));
+        }
+    } else if !input.layers.is_empty() {
+        return Err(bad("Le texte et les stickers vont sur une photo ou une vidéo."));
     }
+    let layer_media = stickers::check_layers(&state, &input.layers).await?;
+    let note = match input.note_user_id {
+        Some(author) => Some(notes::quote_for_reply(&state, user.id, id, author).await?),
+        None => None,
+    };
     if let Some(reply_to) = input.reply_to {
         // Quoting across conversations would leak the quoted text.
         sqlx::query("SELECT 1 FROM messages WHERE id = ? AND conversation_id = ? AND deleted = 0")
@@ -277,15 +311,18 @@ pub async fn send(
         Some(track_id) => Some(music::lookup(&state, user.id, track_id).await?),
         None => None,
     };
+    let note_json = note.as_ref().and_then(|n| serde_json::to_string(n).ok());
+    let mut tx = state.db.begin().await?;
     let message_id = sqlx::query(
         "INSERT INTO messages (conversation_id, sender_id, body, media_id, reply_to, created_at,
-           track_id, track_title, track_artist, track_album, track_duration, track_cover)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+           track_id, track_title, track_artist, track_album, track_duration, track_cover,
+           sticker, layers, note_quote)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(user.id)
     .bind(&body)
-    .bind(&input.media_id)
+    .bind(&media_id)
     .bind(input.reply_to)
     .bind(now_ms())
     .bind(track.as_ref().map(|t| &t.id))
@@ -294,9 +331,14 @@ pub async fn send(
     .bind(track.as_ref().map(|t| &t.album))
     .bind(track.as_ref().map(|t| t.duration))
     .bind(track.as_ref().map(|t| t.has_cover))
-    .execute(&state.db)
+    .bind(sticker)
+    .bind(stickers::layers_json(&input.layers))
+    .bind(note_json)
+    .execute(&mut *tx)
     .await?
     .last_insert_rowid();
+    stickers::link_layers(&mut tx, &layer_media, Some(message_id), None).await?;
+    tx.commit().await?;
     if body.contains('@') {
         store_mentions(&state, message_id, id, user.id, &body).await?;
     }
@@ -317,12 +359,14 @@ pub async fn edit(
         return Err(Error(StatusCode::FORBIDDEN, "Vous ne pouvez modifier que vos messages.".into()));
     }
     require_open(&state, conversation, &members, user.id).await?;
-    let (old, media_id, track_id): (String, Option<String>, Option<String>) =
-        sqlx::query_as("SELECT body, media_id, track_id FROM messages WHERE id = ?")
+    let (old, media_id, track_id, sticker): (String, Option<String>, Option<String>, bool) =
+        sqlx::query_as("SELECT body, media_id, track_id, sticker FROM messages WHERE id = ?")
             .bind(id)
             .fetch_one(&state.db)
             .await?;
-    if track_id.is_some() {
+    // A song alone or a sticker has no text to edit; a photo with a song keeps its
+    // caption editable. Media, song, layers and note quote are kept.
+    if sticker || (track_id.is_some() && media_id.is_none()) {
         return Err(bad("Ce message ne peut pas être modifié."));
     }
     let body = input.body.trim().to_string();
@@ -379,11 +423,14 @@ pub async fn delete(
     let mut tx = state.db.begin().await?;
     sqlx::query(
         "UPDATE messages SET deleted = 1, body = '', media_id = NULL, track_id = NULL, track_title = NULL,
-           track_artist = NULL, track_album = NULL, track_duration = NULL, track_cover = NULL WHERE id = ?",
+           track_artist = NULL, track_album = NULL, track_duration = NULL, track_cover = NULL,
+           sticker = 0, layers = '', note_quote = NULL WHERE id = ?",
     )
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    // Layer stickers may be other people's images: left to the hourly cleanup.
+    sqlx::query("DELETE FROM layer_media WHERE message_id = ?").bind(id).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM reactions WHERE message_id = ?").bind(id).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM message_mentions WHERE message_id = ?").bind(id).execute(&mut *tx).await?;
     tx.commit().await?;

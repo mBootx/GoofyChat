@@ -10,10 +10,12 @@ mod media;
 mod mentions;
 mod messages;
 mod music;
+mod notes;
 mod photos;
 mod presence;
 mod profiles;
 mod state;
+mod stickers;
 mod stories;
 mod ws;
 

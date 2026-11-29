@@ -427,6 +427,53 @@
   display: block;
   background: #000;
 }
+/* 0.5.0: the media sits in its exact box (decor.css .decor-fit/.decor-box, contract §5.2)
+   so its text and stickers line up; a blurred copy fills the rest of the stage. */
+.story-stage .decor-box { background: #000; }
+.story-ambient {
+  position: absolute;
+  inset: -8%;
+  background-size: cover;
+  background-position: center;
+  filter: blur(36px) saturate(1.2) brightness(.5);
+  pointer-events: none;
+  animation: fade var(--dur-slow) var(--ease-out);
+}
+
+/* The story's song, under the author. */
+.story-music {
+  position: absolute;
+  z-index: 4;
+  left: 12px;
+  top: calc(max(10px, env(safe-area-inset-top)) + 62px);
+  max-width: calc(100% - 24px);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px 4px 4px;
+  border-radius: 999px;
+  color: #fff;
+  background: #0000004d;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  font-size: 13px;
+  pointer-events: none;
+  animation: story-pop var(--dur-base) var(--ease-out);
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+.story-music .cover { width: 24px; height: 24px; border-radius: 50%; }
+.story-music-text {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-shadow: 0 1px 3px #00000080;
+}
+.story-music-text span { opacity: .82; }
+.story-music .eq { height: 11px; }
+.story-music .eq i { width: 2.5px; background: #fff; }
+.story-viewer.holding .story-music { opacity: .22; }
+
 .story-placeholder {
   position: relative;
   z-index: 1;
@@ -875,6 +922,18 @@
   padding: 12px 22px;
 }
 .preview-actions .primary svg { width: 18px; height: 18px; }
+
+/* 0.5.0 decor editor over the preview: the bars step aside while a layer is dragged
+   (the bin takes their place) or while a text is typed. */
+.preview-top,
+.preview-bottom { transition: opacity var(--dur-fast) var(--ease-out); }
+.story-preview:has(.decor-editor[data-drag]) .preview-top,
+.story-preview:has(.decor-editor[data-drag]) .preview-bottom,
+.story-preview:has(.decor-text) .preview-top,
+.story-preview:has(.decor-text) .preview-bottom {
+  opacity: 0;
+  pointer-events: none;
+}
 
 .story-upload {
   max-width: 420px;

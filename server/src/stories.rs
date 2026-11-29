@@ -4,14 +4,18 @@
 //!
 //! Story files are never served by media id: `GET /api/stories/{id}/media|poster?k=`
 //! takes a live key (valid while the story is live) or an archive key (author only).
+//!
+//! 0.5.0: a story may carry layers (text, stickers) and a song; the expire loop also
+//! deletes expired notes.
 
 use crate::{
     auth::{now_ms, user_by_id, Auth},
     error::{bad, not_found, Error, Result},
     friends, imaging,
     links::{sign, verify},
-    media,
+    media, music,
     state::AppState,
+    stickers,
 };
 use axum::{
     extract::{Path, Query, Request, State},
@@ -52,12 +56,17 @@ pub struct StoryRow {
     pub file_id: Option<String>,
     pub poster: Option<String>,
     pub compressed: bool,
+    /// JSON of the layers, '' for none.
+    pub layers: String,
+    #[sqlx(flatten)]
+    pub track: music::TrackCols,
 }
 
 pub const SELECT: &str = "SELECT s.id, s.author_id, s.media_id, s.poster_id, s.source_id, s.is_video,
     s.state, s.width, s.height, s.duration_ms, s.created_at, s.expires_at,
     COALESCE(s.media_id, src.media_id) AS file_id, COALESCE(s.poster_id, src.poster_id) AS poster,
-    CASE WHEN s.source_id IS NULL THEN s.compressed ELSE COALESCE(src.compressed, 0) END AS compressed
+    CASE WHEN s.source_id IS NULL THEN s.compressed ELSE COALESCE(src.compressed, 0) END AS compressed,
+    s.layers, s.track_id, s.track_title, s.track_artist, s.track_album, s.track_duration, s.track_cover
     FROM stories s LEFT JOIN stories src ON src.id = s.source_id";
 
 pub async fn load(state: &AppState, id: i64) -> Result<Option<StoryRow>> {
@@ -99,6 +108,8 @@ pub fn story_of(state: &AppState, row: &StoryRow, seen: bool) -> Story {
         seen,
         compressed: row.compressed,
         reshared_from: row.source_id,
+        layers: stickers::parse_layers(&row.layers),
+        track: row.track.track(state),
     }
 }
 
@@ -171,48 +182,59 @@ pub async fn create(
             "Les stories vidéo ne sont pas disponibles sur ce serveur.".into(),
         ));
     }
+    let layer_media = stickers::check_layers(&state, &input.layers).await?;
+    // Calls goofysound: after the cheap checks.
+    let track = match &input.track_id {
+        Some(track_id) => Some(music::lookup(&state, user.id, track_id).await?),
+        None => None,
+    };
     check_limits(&state, user.id).await?;
     let now = now_ms();
-    let id = if is_video {
-        let mut tx = state.db.begin().await?;
-        let id = sqlx::query(
-            "INSERT INTO stories (author_id, media_id, is_video, state, created_at, expires_at)
-             VALUES (?, ?, 1, 'processing', ?, 0)",
-        )
-        .bind(user.id)
-        .bind(&input.media_id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?
-        .last_insert_rowid();
-        sqlx::query("INSERT INTO story_jobs (story_id, kind, created_at) VALUES (?, 'prepare', ?)")
-            .bind(id)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        id
+    // Width and height come from the photo now, from the worker for a video.
+    let photo = if is_video {
+        None
     } else {
         let bytes = media::read(&state, &input.media_id).await?;
         let info = imaging::run(&state, move || imaging::probe(&bytes))
             .await?
             .filter(|i| i.format != image::ImageFormat::Gif)
             .ok_or_else(|| bad("Image illisible."))?;
-        sqlx::query(
-            "INSERT INTO stories (author_id, media_id, is_video, state, width, height, duration_ms, created_at, expires_at)
-             VALUES (?, ?, 0, 'live', ?, ?, ?, ?, ?)",
-        )
-        .bind(user.id)
-        .bind(&input.media_id)
-        .bind(info.width as i64)
-        .bind(info.height as i64)
-        .bind(limits::STORY_PHOTO_MS)
-        .bind(now)
-        .bind(now + limits::STORY_LIFETIME_MS)
-        .execute(&state.db)
-        .await?
-        .last_insert_rowid()
+        Some(info)
     };
+    let mut tx = state.db.begin().await?;
+    let id = sqlx::query(
+        "INSERT INTO stories (author_id, media_id, is_video, state, width, height, duration_ms, created_at,
+           expires_at, layers, track_id, track_title, track_artist, track_album, track_duration, track_cover)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(user.id)
+    .bind(&input.media_id)
+    .bind(is_video)
+    .bind(if is_video { "processing" } else { "live" })
+    .bind(photo.map_or(0, |i| i.width as i64))
+    .bind(photo.map_or(0, |i| i.height as i64))
+    .bind(if is_video { 0 } else { limits::STORY_PHOTO_MS })
+    .bind(now)
+    .bind(if is_video { 0 } else { now + limits::STORY_LIFETIME_MS })
+    .bind(stickers::layers_json(&input.layers))
+    .bind(track.as_ref().map(|t| &t.id))
+    .bind(track.as_ref().map(|t| &t.title))
+    .bind(track.as_ref().map(|t| &t.artist))
+    .bind(track.as_ref().map(|t| &t.album))
+    .bind(track.as_ref().map(|t| t.duration))
+    .bind(track.as_ref().map(|t| t.has_cover))
+    .execute(&mut *tx)
+    .await?
+    .last_insert_rowid();
+    if is_video {
+        sqlx::query("INSERT INTO story_jobs (story_id, kind, created_at) VALUES (?, 'prepare', ?)")
+            .bind(id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+    }
+    stickers::link_layers(&mut tx, &layer_media, None, Some(id)).await?;
+    tx.commit().await?;
     let row = load(&state, id).await?.ok_or_else(not_found)?;
     announce(&state, &row, !is_video).await?;
     Ok(Json(story_of(&state, &row, true)))
@@ -365,21 +387,27 @@ pub async fn reshare(State(state): State<AppState>, Auth(me): Auth, Path(id): Pa
     }
     check_limits(&state, me.id).await?;
     let now = now_ms();
+    let mut tx = state.db.begin().await?;
+    // The layers and the song come along.
     let new = sqlx::query(
-        "INSERT INTO stories (author_id, source_id, is_video, state, width, height, duration_ms, created_at, expires_at)
-         VALUES (?, ?, ?, 'live', ?, ?, ?, ?, ?)",
+        "INSERT INTO stories (author_id, source_id, is_video, state, width, height, duration_ms, created_at, expires_at,
+           layers, track_id, track_title, track_artist, track_album, track_duration, track_cover)
+         SELECT author_id, id, is_video, 'live', width, height, duration_ms, ?, ?,
+           layers, track_id, track_title, track_artist, track_album, track_duration, track_cover
+         FROM stories WHERE id = ?",
     )
-    .bind(me.id)
-    .bind(id)
-    .bind(source.is_video)
-    .bind(source.width)
-    .bind(source.height)
-    .bind(source.duration_ms)
     .bind(now)
     .bind(now + limits::STORY_LIFETIME_MS)
-    .execute(&state.db)
+    .bind(id)
+    .execute(&mut *tx)
     .await?
     .last_insert_rowid();
+    sqlx::query("INSERT INTO layer_media (media_id, story_id) SELECT media_id, ? FROM layer_media WHERE story_id = ?")
+        .bind(new)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     let row = load(&state, new).await?.ok_or_else(not_found)?;
     announce(&state, &row, true).await?;
     Ok(Json(story_of(&state, &row, true)))
@@ -493,6 +521,9 @@ pub async fn expire(state: &AppState, now: i64) -> Result<()> {
     for (id,) in stuck {
         fail_processing(state, id).await?;
     }
+
+    // Notes past their 24 hours go quietly: apps drop them by `expires_at`.
+    crate::notes::expire(state, now).await?;
     Ok(())
 }
 

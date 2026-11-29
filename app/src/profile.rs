@@ -542,6 +542,8 @@ pub fn MyProfile() -> Element {
                         Icon { name: "chevron" } }
                     button { class: "menu-item", onclick: move |_| ctx.open(Screen::StoryArchive),
                         Icon { name: "archive" } span { "Archives des stories" } Icon { name: "chevron" } }
+                    button { class: "menu-item", onclick: move |_| ctx.open(Screen::Stickers),
+                        Icon { name: "sticker" } span { "Mes stickers" } Icon { name: "chevron" } }
                     button { class: "menu-item", onclick: move |_| ctx.open(Screen::Settings),
                         Icon { name: "settings" } span { "Réglages" } Icon { name: "chevron" } }
                 }
@@ -779,6 +781,37 @@ pub fn EditProfile() -> Element {
 // ---------------------------------------------------------------------------------------
 // Viewer
 
+/// 0.5.0: text and stickers of the messages shown by the viewer (`SharedMedia` carries
+/// none), by message id: from the open conversation, else from one page of the one-to-one
+/// conversation's history around the message.
+static VIEWER_LAYERS: GlobalSignal<std::collections::HashMap<i64, Vec<proto::Layer>>> =
+    Signal::global(std::collections::HashMap::new);
+
+const VIEWER_MEDIA_ID: &str = "media-viewer-media";
+
+fn viewer_direct(ctx: Ctx, user_id: i64) -> Option<i64> {
+    ctx.friend(user_id).and_then(|f| f.direct_id).or_else(|| {
+        ctx.conversations
+            .peek()
+            .iter()
+            .find(|c| !c.is_group && c.members.iter().any(|m| m.id == user_id))
+            .map(|c| c.id)
+    })
+}
+
+/// Loads the layers of `message_id` (and its neighbours) once.
+async fn viewer_load_layers(ctx: Ctx, user_id: i64, message_id: i64) {
+    let Some(conversation) = viewer_direct(ctx, user_id) else { return };
+    let path = format!("/api/conversations/{conversation}/messages?before={}", message_id + 1);
+    let page = api::get::<Vec<proto::Message>>(&ctx.token(), &path).await.unwrap_or_default();
+    let mut cache = VIEWER_LAYERS.write();
+    for message in page {
+        cache.insert(message.id, message.layers);
+    }
+    // Not in the page (deleted, or no access): never asked again.
+    cache.entry(message_id).or_default();
+}
+
 /// Full-screen viewer of the photos and videos exchanged with a user (`Overlay::Media`):
 /// arrows or swipe to move, Escape / back to close.
 #[component]
@@ -786,7 +819,17 @@ pub fn MediaViewer(user_id: i64, message_id: i64) -> Element {
     let ctx = use_context::<Ctx>();
     let mut current = use_signal(|| message_id);
     let mut start = use_signal(|| None::<f64>);
+    // (message id, width / height) of the media shown, for its layer box.
+    let mut shape = use_signal(|| (0i64, 0.0f64));
     use_hook(|| js::focus_input("media-viewer"));
+    // Layers of a message outside the open conversation come from its history.
+    use_effect(move || {
+        let id = current();
+        let known = ctx.messages.peek().iter().any(|m| m.id == id) || VIEWER_LAYERS.peek().contains_key(&id);
+        if !known {
+            spawn(viewer_load_layers(ctx, user_id, id));
+        }
+    });
     let shared = SHARED.read().clone();
     let items = if shared.user_id == user_id { shared.items } else { vec![] };
     let index = items.iter().position(|i| i.message_id == current());
@@ -810,6 +853,22 @@ pub fn MediaViewer(user_id: i64, message_id: i64) -> Element {
     };
 
     let item = index.map(|i| items[i].clone());
+    let shown_id = current();
+    let layers: Vec<proto::Layer> = ctx
+        .messages
+        .read()
+        .iter()
+        .find(|m| m.id == shown_id)
+        .map(|m| m.layers.clone())
+        .or_else(|| VIEWER_LAYERS.read().get(&shown_id).cloned())
+        .unwrap_or_default();
+    let ratio = if shape().0 == shown_id { shape().1 } else { 0.0 };
+    let mut measure = move |id: i64| {
+        let r = crate::decor::media_ratio(VIEWER_MEDIA_ID);
+        if r > 0.0 {
+            shape.set((id, r));
+        }
+    };
     let me = ctx.my_id();
     let sender = item.as_ref().map(|i| {
         if i.sender_id == me {
@@ -849,12 +908,23 @@ pub fn MediaViewer(user_id: i64, message_id: i64) -> Element {
                     span { class: "media-count", "{i + 1} / {total}" }
                 }
             }
-            div { class: "media-stage",
+            div { class: "media-stage framed",
                 if let Some(item) = item.clone() {
-                    if is_video(&item) {
-                        video { key: "{item.message_id}", src: api::media_url(&item.media.id), controls: true, autoplay: true, playsinline: true }
-                    } else {
-                        img { key: "{item.message_id}", src: api::media_url(&item.media.id), alt: "", draggable: "false" }
+                    // The media box of contract 0.5.0 §5.2, with the message's layers over it.
+                    div { class: "decor-fit media-fit", style: crate::decor::ratio_style(ratio),
+                        div { class: "decor-box media-box",
+                            if is_video(&item) {
+                                video { key: "{item.message_id}", id: VIEWER_MEDIA_ID, src: api::media_url(&item.media.id),
+                                    controls: true, autoplay: true, playsinline: true,
+                                    onloadedmetadata: move |_| measure(shown_id) }
+                            } else {
+                                img { key: "{item.message_id}", id: VIEWER_MEDIA_ID, src: api::media_url(&item.media.id),
+                                    alt: "", draggable: "false", onload: move |_| measure(shown_id) }
+                            }
+                            if ratio > 0.0 && !layers.is_empty() {
+                                crate::decor::Layers { layers: layers.clone() }
+                            }
+                        }
                     }
                 } else {
                     div { class: "hint", "Chargement…" }

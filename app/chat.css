@@ -110,11 +110,13 @@ html.desktop textarea { user-select: text; -webkit-user-select: text; }
 
 /* ---------- Camera overlay (Overlay::Camera) ---------- */
 .camera { position: absolute; inset: 0; background: #000; color: #fff; overflow: hidden; touch-action: none; animation: msg-fade var(--dur-base) var(--ease-out); }
-.camera-live, .camera-shot img, .camera-shot video { position: absolute; inset: 0; width: 100%; height: 100%; }
-.camera-live { object-fit: cover; }
+.camera-live { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .camera-live[data-facing="user"] { transform: scaleX(-1); }
+/* The shot sits in its exact box (decor.css, contract 0.5.0 §5.2) under the decor editor. */
 .camera-shot { position: absolute; inset: 0; background: #000; }
-.camera-shot img, .camera-shot video { object-fit: contain; }
+.camera-top, .camera-bottom { transition: opacity var(--dur-fast) var(--ease-out); }
+.camera:has(.decor-editor[data-drag]) .camera-top, .camera:has(.decor-editor[data-drag]) .camera-bottom,
+.camera:has(.decor-text) .camera-top, .camera:has(.decor-text) .camera-bottom { opacity: 0; pointer-events: none; }
 .camera-top { position: absolute; left: 0; right: 0; top: 0; z-index: 2; display: flex; align-items: center; justify-content: space-between; gap: 10px;
   padding: 14px; background: linear-gradient(#0008, #0000); }
 .camera-btn { color: #fff; background: #0004; backdrop-filter: blur(6px); }
@@ -142,3 +144,18 @@ html.desktop textarea { user-select: text; -webkit-user-select: text; }
 .camera-error > svg { width: 48px; height: 48px; opacity: .7; }
 .camera-error .ghost { color: #fff; background: #fff2; }
 .attach-icon.camera { color: var(--on-accent, #fff); background: var(--accent); }
+
+/* ---------- Swipe to reply (0.5.0) ---------- */
+
+[data-msg] { touch-action: pan-y; }
+.msg-swiping { user-select: none; -webkit-user-select: none; will-change: transform; }
+.msg-swipe-back { transition: transform var(--dur-base) var(--ease-out); }
+.swipe-reply-icon {
+  position: fixed; z-index: 30; width: 30px; height: 30px; margin: -15px 0 0 -15px;
+  display: grid; place-items: center; border-radius: 50%; pointer-events: none;
+  background: var(--surface); color: var(--muted); border: 1px solid var(--line);
+  opacity: 0; transform: scale(.6);
+  transition: color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
+}
+.swipe-reply-icon svg { width: 16px; height: 16px; }
+.swipe-reply-icon.ready { background: var(--accent); color: var(--on-accent, #fff); border-color: var(--accent); }

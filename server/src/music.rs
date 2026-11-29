@@ -161,6 +161,33 @@ pub fn track_key(state: &AppState, id: &str) -> String {
     sign(state, &format!("track:{id}"))
 }
 
+/// The song columns copied into a story or note row when it was posted.
+#[derive(sqlx::FromRow, Clone, Debug, Default)]
+pub struct TrackCols {
+    pub track_id: Option<String>,
+    pub track_title: Option<String>,
+    pub track_artist: Option<String>,
+    pub track_album: Option<String>,
+    pub track_duration: Option<i64>,
+    pub track_cover: Option<bool>,
+}
+
+impl TrackCols {
+    /// The stored song, with a fresh key.
+    pub fn track(&self, state: &AppState) -> Option<Track> {
+        let id = self.track_id.clone()?;
+        Some(Track {
+            key: track_key(state, &id),
+            title: self.track_title.clone().unwrap_or_default(),
+            artist: self.track_artist.clone().unwrap_or_default(),
+            album: self.track_album.clone().unwrap_or_default(),
+            duration: self.track_duration.unwrap_or(0),
+            has_cover: self.track_cover.unwrap_or(false),
+            id,
+        })
+    }
+}
+
 fn text(song: &Value, field: &str) -> String {
     song[field].as_str().unwrap_or_default().chars().take(200).collect()
 }
@@ -235,6 +262,36 @@ pub async fn search(
     })?;
     let songs = match &response["searchResult3"]["song"] {
         Value::Array(list) => list.iter().filter_map(|s| track_of(&state, s)).take(30).collect(),
+        song @ Value::Object(_) => track_of(&state, song).into_iter().collect(),
+        _ => vec![],
+    };
+    Ok(Json(songs))
+}
+
+#[derive(Deserialize)]
+pub struct RandomQuery {
+    size: Option<usize>,
+}
+
+/// 0.5.0: a random selection of the user's library, shown while the search field is empty.
+pub async fn random(
+    State(state): State<AppState>,
+    Auth(user): Auth,
+    Query(query): Query<RandomQuery>,
+) -> Result<Json<Vec<Track>>> {
+    require_music(&state)?;
+    let creds = creds_of(&state, user.id).await?.ok_or_else(not_linked)?;
+    if !state.allow(user.id.to_string(), "music-random", 30, Duration::from_secs(60)) {
+        return Err(Error(StatusCode::TOO_MANY_REQUESTS, "Doucement ! Patientez un instant.".into()));
+    }
+    let size = query.size.unwrap_or(20).clamp(1, 50);
+    let size_text = size.to_string();
+    let response = call(&state, &creds, "getRandomSongs", &[("size", size_text.as_str())]).await.map_err(|e| match e {
+        SubError::Auth => not_linked(),
+        e => e.into(),
+    })?;
+    let songs = match &response["randomSongs"]["song"] {
+        Value::Array(list) => list.iter().filter_map(|s| track_of(&state, s)).take(size).collect(),
         song @ Value::Object(_) => track_of(&state, song).into_iter().collect(),
         _ => vec![],
     };

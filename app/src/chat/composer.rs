@@ -34,7 +34,7 @@ async fn send_media(ctx: Ctx, id: i64, reply_to: Option<i64>, uploaded: Result<J
     match uploaded {
         Ok(value) => {
             if let Some(media_id) = value.as_string().filter(|s| !s.is_empty()) {
-                let message = NewMessage { body: String::new(), media_id: Some(media_id), reply_to, track_id: None };
+                let message = NewMessage { body: String::new(), media_id: Some(media_id), reply_to, track_id: None, ..Default::default() };
                 post_message(ctx, id, message).await;
             }
         }
@@ -108,7 +108,7 @@ pub fn Composer(
         draft.set(String::new());
         replying.set(None);
         spawn(async move {
-            let message = NewMessage { body: body.clone(), media_id: None, reply_to: quoted.as_ref().map(|m| m.id), track_id: None };
+            let message = NewMessage { body: body.clone(), media_id: None, reply_to: quoted.as_ref().map(|m| m.id), track_id: None, ..Default::default() };
             if !post_message(ctx, id, message).await {
                 draft.set(body);
                 replying.set(quoted);
@@ -262,6 +262,12 @@ pub fn Composer(
                         send();
                     }
                 },
+            }
+            // 0.5.0: stickers, next to the field like the other "empty field" extras.
+            if !is_editing && extras {
+                button { class: "icon composer-sticker", title: "Stickers", aria_label: "Envoyer un sticker", disabled: recording(),
+                    onclick: move |_| panel.set(Some(Panel::Stickers)),
+                    Icon { name: "sticker" } }
             }
             if is_editing {
                 button { class: "icon send", title: "Enregistrer la modification", onclick: move |_| send(), Icon { name: "check" } }

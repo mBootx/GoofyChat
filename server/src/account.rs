@@ -148,7 +148,17 @@ pub async fn delete_account(
     .bind(user.id)
     .execute(&mut *tx)
     .await?;
-    // Cascades to sessions, memberships, messages, reactions, blocks and media rows.
+    // Stickers other people sent from this user's images go with them (other libraries
+    // holding them cascade).
+    sqlx::query(
+        "UPDATE messages SET deleted = 1, body = '', media_id = NULL, sticker = 0, layers = '', note_quote = NULL
+         WHERE sender_id != ?1 AND media_id IN (SELECT id FROM media WHERE owner_id = ?1)",
+    )
+    .bind(user.id)
+    .execute(&mut *tx)
+    .await?;
+    // Cascades to sessions, memberships, messages, reactions, blocks, media rows,
+    // stickers and the note.
     sqlx::query("DELETE FROM users WHERE id = ?").bind(user.id).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM conversations WHERE id NOT IN (SELECT conversation_id FROM members)")
         .execute(&mut *tx)

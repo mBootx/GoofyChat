@@ -74,6 +74,38 @@ mod tests {
         assert!(valid_font("") && valid_font("bebas"));
         assert!(!valid_font("comic-sans"));
     }
+
+    fn text(t: &str, color: &str) -> Layer {
+        Layer {
+            x: 0.5,
+            y: 0.5,
+            scale: 1.0,
+            rotation: 0.0,
+            content: LayerContent::Text { text: t.into(), color: color.into(), font: String::new(), style: TextStyle::Plain },
+        }
+    }
+
+    #[test]
+    fn layers() {
+        assert!(valid_layers(&[]));
+        assert!(valid_layers(&[text("Salut", "#ffffff")]));
+        let sticker = Layer { content: LayerContent::Sticker { media_id: "abc".into() }, ..text("x", "#000000") };
+        assert!(valid_layers(&[sticker.clone()]));
+        assert!(!valid_layers(&[text("", "#ffffff")]));
+        assert!(!valid_layers(&[text("   ", "#ffffff")]));
+        assert!(!valid_layers(&[text("a", "")]));
+        assert!(!valid_layers(&[text(&"a".repeat(limits::LAYER_TEXT_CHARS + 1), "#ffffff")]));
+        assert!(!valid_layers(&[Layer { x: 1.5, ..sticker.clone() }]));
+        assert!(!valid_layers(&[Layer { scale: 0.1, ..sticker.clone() }]));
+        assert!(!valid_layers(&[Layer { rotation: f64::NAN, ..sticker.clone() }]));
+        assert!(!valid_layers(&vec![sticker; limits::LAYERS + 1]));
+        // Wire format: the content is flattened with a "kind" tag.
+        let json = serde_json::to_value(text("Hi", "#ff0000")).unwrap();
+        assert_eq!(json["kind"], "text");
+        assert_eq!(json["style"], "plain");
+        let back: Layer = serde_json::from_value(json).unwrap();
+        assert_eq!(back, text("Hi", "#ff0000"));
+    }
 }
 
 /// Shared limits, checked by the server and pre-checked by the app.
@@ -105,6 +137,174 @@ pub mod limits {
     pub const MENTIONS: usize = 20;
     /// Outgoing friend requests waiting at once.
     pub const PENDING_REQUESTS: usize = 50;
+
+    // ---- 0.5.0 (docs/contract-0.5.0.md) ----
+    /// Width and height of a sticker image (PNG or WebP with transparency).
+    pub const STICKER_SIDE: u32 = 512;
+    pub const STICKER_BYTES: i64 = MB;
+    /// Stickers in one user's library.
+    pub const STICKERS: usize = 200;
+    /// Characters of a note.
+    pub const NOTE_CHARS: usize = 100;
+    /// How long a note stays visible to friends.
+    pub const NOTE_LIFETIME_MS: i64 = 24 * 3600 * 1000;
+    /// A note's short video.
+    pub const NOTE_VIDEO_MS: i64 = 10_000;
+    pub const NOTE_VIDEO_BYTES: i64 = 20 * MB;
+    /// Text and sticker layers over one photo or video.
+    pub const LAYERS: usize = 20;
+    /// Characters of one text layer.
+    pub const LAYER_TEXT_CHARS: usize = 200;
+}
+
+// ---- 0.5.0: layers (text and stickers over a photo or video) ----
+
+/// How a text layer is drawn.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TextStyle {
+    /// Coloured text with a soft shadow.
+    #[default]
+    Plain,
+    /// Text on a rounded box of its colour (the text turns black or white for contrast).
+    Boxed,
+    /// White text with an outline of its colour.
+    Outline,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LayerContent {
+    Text {
+        /// 1 to [`limits::LAYER_TEXT_CHARS`] characters, may contain line breaks.
+        text: String,
+        /// `#rrggbb`.
+        color: String,
+        /// "" (system font) or one of [`FONTS`] ids.
+        #[serde(default)]
+        font: String,
+        #[serde(default)]
+        style: TextStyle,
+    },
+    /// A sticker image (PNG or WebP media, readable by its unguessable id).
+    Sticker { media_id: String },
+}
+
+/// One text or sticker placed over a photo or video. Positions are relative to the
+/// displayed media box so every screen size shows the same composition; the media is
+/// never re-encoded (videos keep their quality, layers stay sharp).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Layer {
+    /// Centre of the layer, as fractions (0..1) of the media width and height.
+    pub x: f64,
+    pub y: f64,
+    /// 1.0 is the default size: text is 6% of the media width high per line, a sticker
+    /// is 30% of the media width wide. Allowed range 0.2..=6.
+    pub scale: f64,
+    /// Degrees, clockwise.
+    pub rotation: f64,
+    #[serde(flatten)]
+    pub content: LayerContent,
+}
+
+/// Checks a list of layers (count, ranges, text length, colour, font). Sticker media
+/// ids are only checked for being non-empty here; the server checks they exist.
+pub fn valid_layers(layers: &[Layer]) -> bool {
+    layers.len() <= limits::LAYERS
+        && layers.iter().all(|l| {
+            (0.0..=1.0).contains(&l.x)
+                && (0.0..=1.0).contains(&l.y)
+                && (0.2..=6.0).contains(&l.scale)
+                && l.rotation.is_finite()
+                && match &l.content {
+                    LayerContent::Text { text, color, font, .. } => {
+                        let n = text.chars().count();
+                        n >= 1
+                            && n <= limits::LAYER_TEXT_CHARS
+                            && !text.trim().is_empty()
+                            && !color.is_empty()
+                            && valid_name_color(color)
+                            && valid_font(font)
+                    }
+                    LayerContent::Sticker { media_id } => !media_id.is_empty() && media_id.len() <= 128,
+                }
+        })
+}
+
+// ---- 0.5.0: stickers ----
+
+/// A sticker of the caller's library (`GET /api/stickers`, oldest first).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Sticker {
+    pub id: i64,
+    /// PNG or WebP, at most [`limits::STICKER_SIDE`] wide and high.
+    pub media: Media,
+    pub created_at: i64,
+}
+
+/// `POST /api/stickers`: adds an image to the caller's library. Either one the caller
+/// just uploaded (`POST /api/media`, made by the app's sticker maker), or the media of a
+/// sticker message or sticker layer visible to the caller ("Ajouter à mes stickers").
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct NewSticker {
+    pub media_id: String,
+}
+
+// ---- 0.5.0: notes ----
+
+/// A friend's (or one's own) note: up to [`limits::NOTE_CHARS`] characters plus at most
+/// one of a song, a sticker or a short video, visible to friends for 24 hours.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Note {
+    pub user_id: i64,
+    pub text: String,
+    #[serde(default)]
+    pub track: Option<Track>,
+    /// The sticker image.
+    #[serde(default)]
+    pub sticker: Option<Media>,
+    /// A short video (at most [`limits::NOTE_VIDEO_MS`]), played muted and looped in the bubble.
+    #[serde(default)]
+    pub video: Option<Media>,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+/// An entry of `GET /api/notes`: the caller's own note (if any) and friends' live notes.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct NoteEntry {
+    pub user: User,
+    pub note: Note,
+}
+
+/// `PUT /api/notes`: replaces the caller's note. `text` may be empty only when an
+/// attachment is given; at most one of `track_id`, `sticker_id`, `video_media_id`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct NewNote {
+    pub text: String,
+    #[serde(default)]
+    pub track_id: Option<String>,
+    /// One of the caller's stickers.
+    #[serde(default)]
+    pub sticker_id: Option<i64>,
+    /// An uploaded video (`POST /api/media`), at most [`limits::NOTE_VIDEO_BYTES`].
+    #[serde(default)]
+    pub video_media_id: Option<String>,
+}
+
+/// What a message answering a note shows above its text (a copy taken when sent).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct NoteQuote {
+    /// The note's author.
+    pub user_id: i64,
+    pub text: String,
+    /// "Titre — Artiste" when the note had a song.
+    #[serde(default)]
+    pub track: Option<String>,
+    #[serde(default)]
+    pub sticker: bool,
+    #[serde(default)]
+    pub video: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -382,6 +582,9 @@ pub struct Quote {
     pub body: String,
     pub mime: Option<String>,
     pub deleted: bool,
+    /// 0.5.0: the quoted message is a sticker.
+    #[serde(default)]
+    pub sticker: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -415,6 +618,15 @@ pub struct Message {
     /// Members mentioned with "@username" in the body (parsed by the server, sender excluded).
     #[serde(default)]
     pub mentions: Vec<i64>,
+    /// 0.5.0: `media` is a sticker: shown large, without a bubble.
+    #[serde(default)]
+    pub sticker: bool,
+    /// 0.5.0: text and stickers drawn over `media` (a photo or video).
+    #[serde(default)]
+    pub layers: Vec<Layer>,
+    /// 0.5.0: the note this message answers.
+    #[serde(default)]
+    pub note: Option<NoteQuote>,
 }
 
 /// `PUT /api/messages/{id}`: new text of one of the caller's messages.
@@ -454,15 +666,25 @@ pub struct NewConversation {
     pub name: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct NewMessage {
     pub body: String,
     pub media_id: Option<String>,
     #[serde(default)]
     pub reply_to: Option<i64>,
-    /// Navidrome song id to share; needs a linked goofysound account.
+    /// Navidrome song id to share; needs a linked goofysound account. 0.5.0: may come
+    /// with `media_id` (a photo or video with music).
     #[serde(default)]
     pub track_id: Option<String>,
+    /// 0.5.0: send one of the caller's stickers (`body`, `media_id` and `track_id` empty).
+    #[serde(default)]
+    pub sticker_id: Option<i64>,
+    /// 0.5.0: layers over `media_id` (needs a photo or video), see [`valid_layers`].
+    #[serde(default)]
+    pub layers: Vec<Layer>,
+    /// 0.5.0: answers this friend's live note (one-to-one conversation with its author).
+    #[serde(default)]
+    pub note_user_id: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -543,6 +765,12 @@ pub struct Story {
     pub compressed: bool,
     /// For a story shared again from the archive: the archived original.
     pub reshared_from: Option<i64>,
+    /// 0.5.0: text and stickers drawn over the media.
+    #[serde(default)]
+    pub layers: Vec<Layer>,
+    /// 0.5.0: the song playing while the story is shown.
+    #[serde(default)]
+    pub track: Option<Track>,
 }
 
 /// One author's live stories, oldest first.
@@ -555,9 +783,15 @@ pub struct StoryReel {
 }
 
 /// `POST /api/stories`: publishes an uploaded file (`POST /api/media` first).
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct NewStory {
     pub media_id: String,
+    /// 0.5.0, see [`valid_layers`].
+    #[serde(default)]
+    pub layers: Vec<Layer>,
+    /// 0.5.0: Navidrome song id; needs a linked goofysound account.
+    #[serde(default)]
+    pub track_id: Option<String>,
 }
 
 /// `GET /api/stories/archive?before=`, newest first.
@@ -693,6 +927,12 @@ pub enum ServerEvent {
     Story { story: Story, user: User },
     /// A story was deleted or left the live list (expired).
     StoryGone { id: i64, user_id: i64 },
+    /// 0.5.0: a friend (or the recipient on another device) posted or replaced a note.
+    Note { entry: NoteEntry },
+    /// 0.5.0: a note was deleted. Expiry sends nothing: apps drop notes past `expires_at`.
+    NoteGone { user_id: i64 },
+    /// 0.5.0: the recipient's sticker library changed on another device: reload `/api/stickers`.
+    Stickers,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

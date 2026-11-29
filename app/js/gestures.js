@@ -4,11 +4,15 @@
 // - Double tap / double click: "double:<id>".
 // - Single tap on a photo of a message (img[data-view]): "tap:<id>", sent once it is clear
 //   the tap is not the start of a double tap.
+// - Swipe left (> 10 px, mostly horizontal) on a bubble: it follows the finger; released past
+//   56 px it reports "reply:<id>".
 // Other modules are reached through globals only (window.GoofyBridge).
 
 const LONG_MS = 450;
 const MOVE_PX = 10;
 const DOUBLE_MS = 300;
+const SWIPE_PX = 56;
+const SWIPE_MAX = 80;
 const android = !!window.GoofyNative;
 
 export function vibrate(ms) {
@@ -22,6 +26,7 @@ export function attachGestures(containerId, callback) {
   let single = null;  // pending "tap" timer
   let suppressUntil = 0;
   let longAt = 0;
+  let swipe = null;   // { id, x, bubble, icon, rect, passed, dx }
 
   const bubbleOf = (e) => {
     const container = document.getElementById(containerId);
@@ -58,10 +63,82 @@ export function attachGestures(containerId, callback) {
       }, LONG_MS);
     }
   };
+  // ---- swipe left to reply ----
+  const reduced = () => matchMedia("(prefers-reduced-motion: reduce)").matches
+    || document.documentElement.dataset.motion === "reduced";
+  const startSwipe = (e) => {
+    const container = document.getElementById(containerId);
+    const bubble = press && container
+      ? [...container.querySelectorAll("[data-msg]")].find((b) => b.dataset.msg === press.id) : null;
+    if (!bubble) return false;
+    const rect = bubble.getBoundingClientRect();
+    const icon = document.createElement("span");
+    icon.className = "swipe-reply-icon";
+    icon.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
+      + 'stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"/>'
+      + '<path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>';
+    document.body.appendChild(icon);
+    bubble.classList.remove("msg-swipe-back");
+    bubble.classList.add("msg-swiping");
+    swipe = { id: press.id, x: press.x, bubble, icon, rect, passed: false, dx: 0 };
+    clear();
+    try { window.getSelection()?.removeAllRanges(); } catch {}
+    return true;
+  };
+  const moveSwipe = (e) => {
+    const s = swipe;
+    const raw = Math.max(0, s.x - e.clientX);
+    // Follows the finger up to 56 px, then with resistance, never beyond 80 px.
+    const d = raw <= SWIPE_PX ? raw : Math.min(SWIPE_MAX, SWIPE_PX + (raw - SWIPE_PX) * 0.4);
+    s.dx = raw;
+    const move = reduced() ? 0 : d;
+    s.bubble.style.transform = `translateX(${-move}px)`;
+    const ready = raw >= SWIPE_PX;
+    if (ready && !s.passed) vibrate(10);
+    s.passed = ready;
+    const progress = Math.min(1, d / SWIPE_PX);
+    s.icon.style.left = `${s.rect.right - d / 2}px`;
+    s.icon.style.top = `${s.rect.top + s.rect.height / 2}px`;
+    s.icon.style.opacity = String(progress);
+    s.icon.style.transform = `scale(${0.6 + 0.4 * progress})`;
+    s.icon.classList.toggle("ready", ready);
+  };
+  const endSwipe = (send) => {
+    const s = swipe;
+    swipe = null;
+    if (!s) return;
+    suppressUntil = Date.now() + 300;
+    s.bubble.classList.remove("msg-swiping");
+    s.bubble.classList.add("msg-swipe-back");
+    s.bubble.style.transform = "";
+    s.icon.style.opacity = "0";
+    s.icon.style.transform = "scale(.6)";
+    setTimeout(() => {
+      s.bubble.classList.remove("msg-swipe-back");
+      s.icon.remove();
+    }, 300);
+    if (send && s.dx >= SWIPE_PX) callback(`reply:${s.id}`);
+  };
+
   const move = (e) => {
-    if (press && Math.hypot(e.clientX - press.x, e.clientY - press.y) > MOVE_PX) clear();
+    if (swipe) {
+      moveSwipe(e);
+      return;
+    }
+    if (!press) return;
+    const dx = e.clientX - press.x;
+    const dy = e.clientY - press.y;
+    if (dx < -MOVE_PX && Math.abs(dx) > Math.abs(dy) && startSwipe(e)) {
+      moveSwipe(e);
+      return;
+    }
+    if (Math.hypot(dx, dy) > MOVE_PX) clear();
   };
   const up = (e) => {
+    if (swipe) {
+      endSwipe(true);
+      return;
+    }
     const p = press;
     clear();
     if (!p || p.fired || Math.hypot(e.clientX - p.x, e.clientY - p.y) > MOVE_PX) return;
@@ -81,7 +158,10 @@ export function attachGestures(containerId, callback) {
       single = setTimeout(() => callback(`tap:${p.id}`), DOUBLE_MS);
     }
   };
-  const cancel = () => clear();
+  const cancel = () => {
+    endSwipe(false);
+    clear();
+  };
   const context = (e) => {
     const bubble = bubbleOf(e);
     if (!bubble) return;
@@ -106,6 +186,7 @@ export function attachGestures(containerId, callback) {
   ];
   for (const [type, fn] of listeners) document.addEventListener(type, fn, true);
   return () => {
+    endSwipe(false);
     clear();
     clearTimeout(single);
     for (const [type, fn] of listeners) document.removeEventListener(type, fn, true);

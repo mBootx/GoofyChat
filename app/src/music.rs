@@ -219,9 +219,9 @@ pub fn TrackCard(track: Track, slot: String) -> Element {
     }
 }
 
-/// One search result: preview and send.
+/// One search result: preview, and `action` ("Envoyer", "Choisir").
 #[component]
-fn ResultRow(track: Track, sending: bool, busy: bool, on_send: EventHandler<Track>) -> Element {
+fn ResultRow(track: Track, action: &'static str, sending: bool, busy: bool, on_send: EventHandler<Track>) -> Element {
     let slot = format!("preview:{}", track.id);
     let state = use_slot(slot.clone());
     let current = state();
@@ -250,24 +250,44 @@ fn ResultRow(track: Track, sending: bool, busy: bool, on_send: EventHandler<Trac
                 if loading { span { class: "spinner" } } else { Icon { name: crate::ui::pick(playing, "pause", "play") } }
             }
             button { class: "send-track", disabled: busy, onclick: move |_| on_send.call(sent.clone()),
-                if sending { "Envoi…" } else { "Envoyer" }
+                if sending { "Envoi…" } else { "{action}" }
             }
         }
     }
 }
 
-/// Composer sheet: find a song on goofysound and share it.
-/// `on_close` receives true when a song was sent.
+/// The goofysound search and its result rows, shared by [`MusicSheet`] and [`TrackPicker`].
+/// Shows the "link your account" hint when there is no goofysound account. `pending` is the
+/// song being sent (its row says "Envoi…" and every row is disabled).
 #[component]
-pub fn MusicSheet(id: i64, reply_to: Option<i64>, on_close: EventHandler<bool>) -> Element {
+fn TrackSearch(action: &'static str, pending: Option<String>, on_choose: EventHandler<Track>) -> Element {
     let ctx = use_context::<Ctx>();
     let mut query = use_signal(String::new);
     let mut results = use_signal(|| None::<Vec<Track>>);
     let mut searching = use_signal(|| false);
     let mut locked = use_signal(String::new);
     let mut error = use_signal(String::new);
-    let mut sending = use_signal(|| None::<String>);
     let mut generation = use_signal(|| 0u32);
+    // 0.5.0: a random selection of the library, shown while the field is empty.
+    let mut random = use_signal(Vec::<Track>::new);
+    let mut shuffling = use_signal(|| false);
+
+    let mut load_random = move || {
+        if *shuffling.peek() {
+            return;
+        }
+        shuffling.set(true);
+        spawn(async move {
+            let result = api::get::<Vec<Track>>(&ctx.token(), "/api/music/random?size=20").await;
+            shuffling.set(false);
+            match result {
+                Ok(list) => random.set(list),
+                Err(f) if f.status == 403 => locked.set(f.message),
+                Err(f) if f.status == 401 => ctx.fail(f),
+                Err(f) => error.set(f.message),
+            }
+        });
+    };
 
     use_hook(move || {
         if ctx.desktop || *ctx.wide.peek() {
@@ -278,11 +298,13 @@ pub fn MusicSheet(id: i64, reply_to: Option<i64>, on_close: EventHandler<bool>) 
             if let Ok(links) = api::get::<Links>(&ctx.token(), "/api/links").await {
                 if links.navidrome.is_none() {
                     locked.set("Liez votre compte goofysound dans les réglages.".into());
+                } else {
+                    load_random();
                 }
             }
         });
     });
-    // A preview never outlives the sheet.
+    // A preview never outlives the search.
     use_drop(|| stop("preview:"));
 
     let search = move |e: FormEvent| {
@@ -321,13 +343,69 @@ pub fn MusicSheet(id: i64, reply_to: Option<i64>, on_close: EventHandler<bool>) 
         });
     };
 
+    let busy = pending.is_some();
+    rsx! {
+        if !locked().is_empty() {
+            LinkNeeded { message: locked(), service: "goofysound" }
+        } else {
+            label { class: "search-field",
+                Icon { name: "search" }
+                input { id: "music-search", placeholder: "Titre, artiste ou album…", value: "{query}",
+                    autocomplete: "off", autocapitalize: "none", r#type: "search", oninput: search }
+                if searching() {
+                    span { class: "spinner" }
+                }
+            }
+            div { class: "music-results",
+                if !error().is_empty() {
+                    div { class: "sheet-note error-note", "{error}" }
+                }
+                match results() {
+                    None if !random.read().is_empty() => rsx! {
+                        div { class: "random-head",
+                            span { "Au hasard" }
+                            button { class: "shuffle-btn", disabled: shuffling(), onclick: move |_| load_random(), "Mélanger" }
+                        }
+                        for track in random() {
+                            ResultRow { key: "{track.id}", action, sending: pending.as_deref() == Some(track.id.as_str()),
+                                busy, track: track.clone(), on_send: move |t: Track| on_choose.call(t) }
+                        }
+                    },
+                    None => rsx! {
+                        div { class: "sheet-note",
+                            div { class: "note-art", Icon { name: "music" } }
+                            "Cherchez un titre, un artiste ou un album de votre bibliothèque."
+                        }
+                    },
+                    Some(list) if list.is_empty() => rsx! {
+                        div { class: "sheet-note", "Aucun morceau ne correspond à « {query.peek().trim()} »." }
+                    },
+                    Some(list) => rsx! {
+                        for track in list {
+                            ResultRow { key: "{track.id}", action, sending: pending.as_deref() == Some(track.id.as_str()),
+                                busy, track: track.clone(), on_send: move |t: Track| on_choose.call(t) }
+                        }
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// Composer sheet: find a song on goofysound and share it.
+/// `on_close` receives true when a song was sent.
+#[component]
+pub fn MusicSheet(id: i64, reply_to: Option<i64>, on_close: EventHandler<bool>) -> Element {
+    let ctx = use_context::<Ctx>();
+    let mut sending = use_signal(|| None::<String>);
+
     let send = move |track: Track| {
         if sending.peek().is_some() {
             return;
         }
         sending.set(Some(track.id.clone()));
         spawn(async move {
-            let message = NewMessage { body: String::new(), media_id: None, reply_to, track_id: Some(track.id.clone()) };
+            let message = NewMessage { body: String::new(), media_id: None, reply_to, track_id: Some(track.id.clone()), ..Default::default() };
             if chat::post_message(ctx, id, message).await {
                 on_close.call(true);
             } else {
@@ -336,7 +414,6 @@ pub fn MusicSheet(id: i64, reply_to: Option<i64>, on_close: EventHandler<bool>) 
         });
     };
 
-    let busy = sending().is_some();
     rsx! {
         div { class: "backdrop", onclick: move |_| on_close.call(false),
             div { class: "sheet music-sheet", onclick: move |e| e.stop_propagation(),
@@ -348,40 +425,31 @@ pub fn MusicSheet(id: i64, reply_to: Option<i64>, on_close: EventHandler<bool>) 
                     }
                     button { class: "icon", title: "Fermer", onclick: move |_| on_close.call(false), Icon { name: "hangup" } }
                 }
-                if !locked().is_empty() {
-                    LinkNeeded { message: locked(), service: "goofysound" }
-                } else {
-                    label { class: "search-field",
-                        Icon { name: "search" }
-                        input { id: "music-search", placeholder: "Titre, artiste ou album…", value: "{query}",
-                            autocomplete: "off", autocapitalize: "none", r#type: "search", oninput: search }
-                        if searching() {
-                            span { class: "spinner" }
-                        }
+                TrackSearch { action: "Envoyer", pending: sending(), on_choose: send }
+            }
+        }
+    }
+}
+
+// ---- 0.5.0 (docs/contract-0.5.0.md §5.4) ----
+
+/// Reusable song search: picks a track without sending anything (decor editor, notes).
+/// Shows "Liez votre compte goofysound" when the account is not linked. The caller closes it
+/// after a pick; extracts stop when it goes away.
+#[component]
+pub fn TrackPicker(on_pick: EventHandler<Track>, on_close: EventHandler<()>) -> Element {
+    rsx! {
+        div { class: "backdrop", onclick: move |_| on_close.call(()),
+            div { class: "sheet music-sheet track-picker", onclick: move |e| e.stop_propagation(),
+                div { class: "sheet-head",
+                    div { class: "sheet-badge", Icon { name: "music" } }
+                    div { class: "sheet-title",
+                        b { "Ajouter un morceau" }
+                        span { "depuis goofysound" }
                     }
-                    div { class: "music-results",
-                        if !error().is_empty() {
-                            div { class: "sheet-note error-note", "{error}" }
-                        }
-                        match results() {
-                            None => rsx! {
-                                div { class: "sheet-note",
-                                    div { class: "note-art", Icon { name: "music" } }
-                                    "Cherchez un titre, un artiste ou un album de votre bibliothèque."
-                                }
-                            },
-                            Some(list) if list.is_empty() => rsx! {
-                                div { class: "sheet-note", "Aucun morceau ne correspond à « {query.peek().trim()} »." }
-                            },
-                            Some(list) => rsx! {
-                                for track in list {
-                                    ResultRow { key: "{track.id}", sending: sending().as_deref() == Some(track.id.as_str()),
-                                        busy, track: track.clone(), on_send: send }
-                                }
-                            },
-                        }
-                    }
+                    button { class: "icon", title: "Fermer", onclick: move |_| on_close.call(()), Icon { name: "hangup" } }
                 }
+                TrackSearch { action: "Choisir", pending: None, on_choose: move |t: Track| on_pick.call(t) }
             }
         }
     }

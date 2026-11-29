@@ -128,6 +128,7 @@ pub fn Conversations() -> Element {
                     }
                 }
             }
+            crate::notes::NotesRow {}
             ConversationList {}
             button { class: "fab", title: "Nouvelle discussion", onclick: move |_| ctx.open(Screen::New), Icon { name: "plus" } }
         }

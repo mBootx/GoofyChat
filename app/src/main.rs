@@ -3,16 +3,19 @@ mod api;
 mod call;
 mod camera;
 mod chat;
+mod decor;
 mod friends;
 mod home;
 mod links;
 mod music;
 mod nav;
+mod notes;
 mod photos;
 mod js;
 mod profile;
 mod screens;
 mod settings;
+mod stickers;
 mod stories;
 mod theme;
 mod ui;
@@ -21,7 +24,7 @@ use dioxus::core::spawn_forever;
 use dioxus::prelude::*;
 use futures_channel::mpsc;
 use futures_util::StreamExt;
-use proto::{Conversation, Friend, FriendRequests, Message, ServerEvent, Session, StoryReel, User};
+use proto::{Conversation, Friend, FriendRequests, Message, NoteEntry, ServerEvent, Session, Sticker, StoryReel, User};
 use serde::Deserialize;
 use std::collections::HashSet;
 use wasm_bindgen::{prelude::Closure, JsValue};
@@ -54,6 +57,8 @@ pub enum Screen {
     EditProfile,
     Friends,
     StoryArchive,
+    /// 0.5.0: the caller's sticker library (`stickers::StickerLibrary`).
+    Stickers,
 }
 
 /// Full-screen layers above every screen and the tab bar. Opened with
@@ -68,6 +73,12 @@ pub enum Overlay {
     Camera { conversation_id: i64 },
     /// Full-screen viewer for photos/videos exchanged with a user.
     Media { user_id: i64, message_id: i64 },
+    /// 0.5.0: write or replace one's own note (`notes::NoteEditor`).
+    NoteEditor,
+    /// 0.5.0: a friend's note, with a reply field (`notes::NoteViewer`).
+    Note { user_id: i64 },
+    /// 0.5.0: import an image and make a sticker, whole or cut out (`stickers::StickerMaker`).
+    StickerMaker,
 }
 
 /// A newer desktop release, found by the desktop shell.
@@ -111,6 +122,11 @@ pub struct Ctx {
     pub stories: Signal<Vec<StoryReel>>,
     /// Desktop right pane shown; persisted with `music::pref("side.open")`.
     pub side_open: Signal<bool>,
+    // ---- 0.5.0 (docs/contract-0.5.0.md) ----
+    /// Own note first (if any), then friends' live notes, newest first (`notes::load`).
+    pub notes: Signal<Vec<NoteEntry>>,
+    /// The caller's sticker library, oldest first (`stickers::load`).
+    pub stickers: Signal<Vec<Sticker>>,
 }
 
 impl Ctx {
@@ -159,6 +175,8 @@ impl Ctx {
         self.requests.set(FriendRequests::default());
         self.online.set(HashSet::new());
         self.stories.set(vec![]);
+        self.notes.set(vec![]);
+        self.stickers.set(vec![]);
         music::stop("");
     }
 
@@ -372,6 +390,8 @@ impl Ctx {
                 activity::load(self).await;
                 friends::load(self).await;
                 stories::load(self).await;
+                notes::load(self).await;
+                stickers::load(self).await;
                 let open = self.screen.peek().clone();
                 match open {
                     Screen::Chat(id) => {
@@ -434,11 +454,16 @@ impl Ctx {
             ServerEvent::Friends { notice } => {
                 friends::on_friends(self, notice).await;
                 stories::load(self).await;
+                notes::load(self).await;
             }
             ServerEvent::Presence { user_id, online } => friends::on_presence(self, user_id, online),
             ServerEvent::UserChanged { user } => friends::on_user_changed(self, user),
             ServerEvent::Story { story, user } => stories::on_story(self, story, user),
             ServerEvent::StoryGone { id, user_id } => stories::on_story_gone(self, id, user_id),
+            // 0.5.0 events (docs/contract-0.5.0.md).
+            ServerEvent::Note { entry } => notes::on_note(self, entry),
+            ServerEvent::NoteGone { user_id } => notes::on_note_gone(self, user_id),
+            ServerEvent::Stickers => stickers::load(self).await,
             // Anything a newer server adds.
             #[allow(unreachable_patterns)]
             _ => {}
@@ -484,6 +509,8 @@ fn App() -> Element {
         online: Signal::new(HashSet::new()),
         stories: Signal::new(vec![]),
         side_open: Signal::new(music::pref("side.open") != "0"),
+        notes: Signal::new(vec![]),
+        stickers: Signal::new(vec![]),
     });
     let mut call = use_signal(call::CallView::default);
 
@@ -506,7 +533,7 @@ fn App() -> Element {
                     ctx.close_overlay();
                 } else if matches!(
                     *ctx.screen.peek(),
-                    Screen::New | Screen::Settings | Screen::Profile(_) | Screen::EditProfile | Screen::Friends | Screen::StoryArchive
+                    Screen::New | Screen::Settings | Screen::Profile(_) | Screen::EditProfile | Screen::Friends | Screen::StoryArchive | Screen::Stickers
                 ) {
                     js::pop_screen();
                 }
@@ -620,6 +647,9 @@ fn App() -> Element {
                             Overlay::StoryComposer => rsx! { stories::StoryComposer {} },
                             Overlay::Camera { conversation_id } => rsx! { camera::Camera { key: "{conversation_id}", conversation_id } },
                             Overlay::Media { user_id, message_id } => rsx! { profile::MediaViewer { key: "{user_id}-{message_id}", user_id, message_id } },
+                            Overlay::NoteEditor => rsx! { notes::NoteEditor {} },
+                            Overlay::Note { user_id } => rsx! { notes::NoteViewer { key: "{user_id}", user_id } },
+                            Overlay::StickerMaker => rsx! { stickers::StickerMaker {} },
                         }
                     }
                 }
@@ -650,6 +680,7 @@ fn show_screen(screen: Screen, wide: bool) -> Element {
         Screen::EditProfile => rsx! { profile::EditProfile {} },
         Screen::Friends => rsx! { friends::FriendsScreen {} },
         Screen::StoryArchive => rsx! { stories::StoryArchive {} },
+        Screen::Stickers => rsx! { stickers::StickerLibrary {} },
     }
 }
 
