@@ -66,9 +66,40 @@ during the image build.
 - Per-user media storage quota defaults to 5 GB (`USER_QUOTA_MB=5120`), shared
   across messages, profile media and archived stories. Temporary large files up to 1 GB
   expire after 24 hours and have their own server cap (`TEMP_QUOTA_MB=20480`).
-- All data is in the `goofychat_data` Docker volume. Back it up. It includes
-  `secret.key`, which signs music, photo and story links and encrypts the stored
-  FileBrowser passwords. Losing it means everyone must link their photos again.
+- All data is in the `goofychat_data` Docker volume. It includes `secret.key`, which
+  signs music, photo and story links and encrypts the stored FileBrowser passwords.
+  Losing it means everyone must link their photos again. The server backs it all up
+  by itself (next section).
+
+## Backups
+
+Since 0.6.2 the server makes an encrypted backup every night, while it keeps running.
+
+1. Create the key once and keep a copy **away from this machine** (a password manager):
+   without it the backups can't be read.
+   `docker compose run --rm --no-deps server chat-server backup-key`
+2. Put it in `deploy/.env` as `BACKUP_KEY=<the 64 characters>`. Optional:
+   `BACKUP_HOUR` (default 4, local time), `BACKUP_KEEP_DAILY` (7),
+   `BACKUP_KEEP_WEEKLY` (4), `BACKUP_HOST_DIR` (default `~/goofychat-backups/auto`).
+3. Create the folder for the server's user:
+   `mkdir -p ~/goofychat-backups/auto && docker run --rm -v ~/goofychat-backups/auto:/b debian:bookworm-slim chown 10001 /b`
+4. `docker compose up -d server`. Check it right away with
+   `docker compose exec server chat-server backup-now`.
+
+What it writes into the folder:
+- `snapshots/YYYYMMDD-HHMMSS/`: the database (a consistent copy) and `secret.key`.
+- `media/`: every file, encrypted once, then only the new ones each night.
+- `trash/`: files deleted from the server, kept as long as the oldest snapshot.
+- `status.json`: the last run's result.
+
+Each snapshot is decrypted again and checked before older ones are removed. Copy the
+folder off-site (another disk, `rclone` to a cloud drive): it is encrypted with
+XChaCha20-Poly1305, so it can safely sit on someone else's storage.
+
+To restore, into a new or empty folder of the data volume:
+`docker compose exec server chat-server backup-restore latest /data/restore`
+(or a snapshot name instead of `latest`). It writes `chat.db`, `secret.key` and `media/`.
+Stop the server, move them into place of the old ones, and start it again.
 
 ## SelfHost-hub (music and photos)
 

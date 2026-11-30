@@ -158,6 +158,11 @@ pub mod limits {
     pub const STICKERS: usize = 200;
     /// Characters of a note.
     pub const NOTE_CHARS: usize = 100;
+    /// 0.7.0: members of a group, its creator included (creation allows 1 + 49 others).
+    pub const GROUP_MEMBERS: usize = 50;
+    /// 0.7.0: "Ce jour-là": photos per past year, and how many years back to look.
+    pub const ON_THIS_DAY_PER_YEAR: usize = 12;
+    pub const ON_THIS_DAY_YEARS: i32 = 15;
     /// How long a note stays visible to friends.
     pub const NOTE_LIFETIME_MS: i64 = 24 * 3600 * 1000;
     /// A note's short video.
@@ -328,6 +333,9 @@ pub struct NoteQuote {
     pub sticker: bool,
     #[serde(default)]
     pub video: bool,
+    /// 0.7.0: the message is a reaction to the note: its body is one of [`REACTIONS`].
+    #[serde(default)]
+    pub reaction: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -896,6 +904,25 @@ pub struct PhotoPage {
     pub next: Option<String>,
 }
 
+/// 0.7.0: the photos of one past year taken on today's day and month.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct YearPhotos {
+    pub year: i32,
+    /// How many years ago (1 = last year).
+    pub years_ago: i32,
+    /// Newest first, at most [`limits::ON_THIS_DAY_PER_YEAR`].
+    pub photos: Vec<Photo>,
+}
+
+/// 0.7.0: `GET /api/photos/on-this-day?date=YYYY-MM-DD&tz=<minutes east of UTC>`
+/// ("Ce jour-là"). Most recent year first; empty when nothing matches or Photos is
+/// not linked.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct OnThisDay {
+    pub date: String,
+    pub years: Vec<YearPhotos>,
+}
+
 /// `POST /api/photos/import`: copies a backed-up photo into Goofy Chat and returns its [`Media`].
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ImportPhoto {
@@ -991,6 +1018,48 @@ pub struct Message {
     /// 0.6.0: temporary 24h large file attachment (up to 1 GB).
     #[serde(default)]
     pub temp_file: Option<TempFile>,
+    /// 0.7.0: a line written by the server (member added or left, message pinned).
+    /// `sender` is who did it, `body` is empty; it can't be replied to, edited,
+    /// reacted to, pinned or deleted, and never notifies.
+    #[serde(default)]
+    pub system: Option<SystemEvent>,
+}
+
+/// 0.7.0: what a system line in a conversation says.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SystemEvent {
+    /// `sender` added these people to the group.
+    Added { users: Vec<User> },
+    /// `sender` left the group.
+    Left,
+    /// `sender` pinned the message `message_id` (shown as "X a épinglé un message").
+    Pinned { message_id: i64 },
+    /// `sender` unpinned the pinned message.
+    Unpinned,
+}
+
+/// 0.7.0: the pinned message of a conversation.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Pinned {
+    pub message: Message,
+    /// Who pinned it.
+    pub by: User,
+    /// Unix ms.
+    pub at: i64,
+}
+
+/// 0.7.0: `POST /api/conversations/{id}/members`: adds friends of the caller to a group.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct AddMembers {
+    pub user_ids: Vec<i64>,
+}
+
+/// 0.7.0: `PUT /api/conversations/{id}/pin`: pins a message of the conversation, or
+/// unpins with none.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PinMessage {
+    pub message_id: Option<i64>,
 }
 
 /// `PUT /api/messages/{id}`: new text of one of the caller's messages.
@@ -1021,6 +1090,9 @@ pub struct Conversation {
     /// way): readable, but sending, editing, reacting and calling are refused.
     #[serde(default)]
     pub locked: bool,
+    /// 0.7.0: the pinned message, if any (never a deleted or system message).
+    #[serde(default)]
+    pub pinned: Option<Pinned>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1052,6 +1124,10 @@ pub struct NewMessage {
     /// 0.6.0: completed temporary large file id (`POST /api/temp-files/{id}/finish`).
     #[serde(default)]
     pub temp_file_id: Option<String>,
+    /// 0.7.0: with `note_user_id`: a reaction to the note; `body` must be one of
+    /// [`REACTIONS`] and nothing else may be attached.
+    #[serde(default)]
+    pub note_reaction: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

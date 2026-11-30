@@ -1,10 +1,11 @@
 //! "Envoyer depuis mes photos": the attach menu of the composer and a picker for the
 //! photos and videos SelfHost-hub backed up to FileBrowser.
 
-use crate::{api, chat, js, links::LinkNeeded, music, stickers, ui::Icon, Ctx, Overlay};
+use crate::{api, chat, js, links::LinkNeeded, local_store, music, stickers, ui::Icon, Ctx, Overlay};
 use dioxus::core::spawn_forever;
 use dioxus::prelude::*;
-use proto::{ImportPhoto, Media, Message, NewMessage, Photo, Sticker};
+use gloo_timers::future::TimeoutFuture;
+use proto::{ImportPhoto, Media, Message, NewMessage, OnThisDay, Photo, Sticker, YearPhotos};
 use serde::Deserialize;
 use wasm_bindgen::JsValue;
 
@@ -459,6 +460,253 @@ fn PhotoTile(photo: Photo, order: Option<usize>, on_toggle: EventHandler<Photo>)
             span { class: "photo-check",
                 if let Some(n) = order { "{n}" }
             }
+        }
+    }
+}
+
+// ---- 0.7.0: "Ce jour-là" ----
+
+/// The photos taken on today's day and month in past years, shared by the home card and
+/// its full-screen viewer.
+#[derive(Clone, Default, PartialEq)]
+struct DayState {
+    /// Whose photos these are (a new session must not show them).
+    user: i64,
+    /// Local date (`YYYY-MM-DD`) of the last answer, empty before the first one.
+    date: String,
+    years: Vec<YearPhotos>,
+    loading: bool,
+}
+
+static DAY: GlobalSignal<DayState> = Signal::global(DayState::default);
+
+/// `localStorage` key holding the date (`YYYY-MM-DD`) the card was hidden for.
+const HIDDEN_KEY: &str = "day.hidden";
+
+fn today() -> String {
+    iso(&date(js_sys::Date::now()))
+}
+
+fn is_hidden() -> bool {
+    local_store::ls_get(HIDDEN_KEY).is_some_and(|d| d == today())
+}
+
+/// "Il y a 1 an" / "Il y a 3 ans"
+fn years_ago_label(years: i32) -> String {
+    if years == 1 { "Il y a 1 an".into() } else { format!("Il y a {years} ans") }
+}
+
+/// Asks the server once per local date and session. Failures other than "Photos not
+/// linked" leave the state alone so the next check tries again.
+async fn load_day(ctx: Ctx) {
+    let today = today();
+    let me = ctx.my_id();
+    {
+        let state = DAY.peek();
+        if state.loading || (state.user == me && state.date == today) {
+            return;
+        }
+    }
+    {
+        let mut state = DAY.write();
+        if state.user != me {
+            *state = DayState { user: me, ..DayState::default() };
+        }
+        state.loading = true;
+    }
+    // Minutes east of UTC.
+    let tz = -(date(js_sys::Date::now()).get_timezone_offset() as i64);
+    let path = format!("/api/photos/on-this-day?date={today}&tz={tz}");
+    let result = api::get::<OnThisDay>(&ctx.token(), &path).await;
+    let mut state = DAY.write();
+    state.loading = false;
+    match result {
+        Ok(found) => {
+            state.date = today;
+            state.years = found.years;
+        }
+        Err(f) if f.status == 403 => {
+            state.date = today;
+            state.years.clear();
+        }
+        Err(f) if f.status == 401 => {
+            drop(state);
+            ctx.fail(f);
+        }
+        Err(_) => {}
+    }
+}
+
+/// The card of the home screen: one strip of thumbnails per past year. Nothing is shown
+/// while loading, on error, when empty, or once hidden for the day.
+#[component]
+pub fn OnThisDayCard() -> Element {
+    let ctx = use_context::<Ctx>();
+    let mut hidden = use_signal(is_hidden);
+    use_hook(move || {
+        spawn(async move {
+            loop {
+                load_day(ctx).await;
+                hidden.set(is_hidden());
+                // Also notices a date change while the app stays open.
+                TimeoutFuture::new(10 * 60 * 1000).await;
+            }
+        });
+    });
+    let state = DAY.read();
+    if hidden() || state.user != ctx.my_id() || state.years.is_empty() {
+        return rsx! {};
+    }
+    let mut offset = 0;
+    let rows: Vec<(YearPhotos, usize)> = state
+        .years
+        .iter()
+        .map(|year| {
+            let first = offset;
+            offset += year.photos.len();
+            (year.clone(), first)
+        })
+        .collect();
+    rsx! {
+        section { class: "day-card", aria_label: "Ce jour-là",
+            header { class: "day-head",
+                h3 { "Ce jour-là" }
+                button { class: "icon", title: "Masquer jusqu'à demain", aria_label: "Masquer jusqu'à demain",
+                    onclick: move |_| {
+                        local_store::ls_set(HIDDEN_KEY, &today());
+                        hidden.set(true);
+                    },
+                    Icon { name: "hangup" }
+                }
+            }
+            for (year, first) in rows {
+                div { key: "{year.year}", class: "day-year",
+                    div { class: "day-year-head",
+                        b { {years_ago_label(year.years_ago)} }
+                        span { "{year.year}" }
+                    }
+                    div { class: "day-strip",
+                        for (i, photo) in year.photos.iter().cloned().enumerate() {
+                            DayThumb { key: "{photo.path}", photo,
+                                on_open: move |_| ctx.open_overlay(Overlay::DayPhotos { start: first + i }) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn DayThumb(photo: Photo, on_open: EventHandler<()>) -> Element {
+    let mut broken = use_signal(|| false);
+    let url = thumb_url(&photo);
+    rsx! {
+        button { class: "day-thumb", title: "{photo.name}", onclick: move |_| on_open.call(()),
+            if broken() {
+                div { class: "photo-missing", Icon { name: crate::ui::pick(photo.is_video, "video", "image") } }
+            } else {
+                img { src: "{url}", alt: "", loading: "lazy", decoding: "async", draggable: "false",
+                    onerror: move |_| broken.set(true) }
+            }
+            if photo.is_video {
+                span { class: "video-badge", Icon { name: "play" } "Vidéo" }
+            }
+        }
+    }
+}
+
+/// `Overlay::DayPhotos { start }`: the photos of the card full screen, arrows or swipe to
+/// move, Escape / back to close.
+#[component]
+pub fn DayViewer(start: usize) -> Element {
+    let ctx = use_context::<Ctx>();
+    let mut current = use_signal(|| start);
+    let mut pointer = use_signal(|| None::<f64>);
+    use_hook(|| js::focus_input("day-viewer"));
+    let flat: Vec<(Photo, i32)> = {
+        let state = DAY.read();
+        if state.user == ctx.my_id() {
+            state.years.iter().flat_map(|y| y.photos.iter().map(move |p| (p.clone(), y.years_ago))).collect()
+        } else {
+            vec![]
+        }
+    };
+    let total = flat.len();
+    let index = current().min(total.saturating_sub(1));
+    let mut go = move |delta: i64| {
+        let target = (*current.peek()).min(total.saturating_sub(1)) as i64 + delta;
+        if target >= 0 && target < total as i64 {
+            current.set(target as usize);
+        }
+    };
+    let shown = flat.get(index).cloned();
+    rsx! {
+        div { class: "media-viewer", id: "day-viewer", tabindex: "0",
+            onkeydown: move |e| match e.key() {
+                Key::ArrowLeft => go(-1),
+                Key::ArrowRight => go(1),
+                _ => {}
+            },
+            onpointerdown: move |e| pointer.set(Some(e.client_coordinates().x)),
+            onpointerup: move |e| {
+                if let Some(x) = pointer() {
+                    let dx = e.client_coordinates().x - x;
+                    if dx > 60.0 {
+                        go(-1);
+                    } else if dx < -60.0 {
+                        go(1);
+                    }
+                }
+                pointer.set(None);
+            },
+            div { class: "media-top",
+                button { class: "icon", title: "Fermer", onclick: move |_| ctx.close_overlay(), Icon { name: "back" } }
+                div { class: "media-info",
+                    if let Some((photo, ago)) = &shown {
+                        b { {years_ago_label(*ago)} }
+                        span { {crate::ui::long_day(photo.taken)} }
+                    }
+                }
+                if total > 0 {
+                    span { class: "media-count", "{index + 1} / {total}" }
+                }
+            }
+            div { class: "media-stage day-stage",
+                if let Some((photo, _)) = shown.clone() {
+                    DayLarge { key: "{photo.path}", photo }
+                }
+            }
+            if index > 0 {
+                button { class: "media-nav prev", title: "Précédente", onclick: move |e| { e.stop_propagation(); go(-1) },
+                    Icon { name: "back" } }
+            }
+            if index + 1 < total {
+                button { class: "media-nav next", title: "Suivante", onclick: move |e| { e.stop_propagation(); go(1) },
+                    Icon { name: "chevron" } }
+            }
+        }
+    }
+}
+
+/// The large preview of one photo (a video shows its poster frame).
+#[component]
+fn DayLarge(photo: Photo) -> Element {
+    let mut loaded = use_signal(|| false);
+    let mut failed = use_signal(|| false);
+    let url = format!("{}&size=large", thumb_url(&photo));
+    rsx! {
+        if failed() {
+            div { class: "hint", "Aperçu indisponible." }
+        } else {
+            if !loaded() {
+                span { class: "spinner day-wait" }
+            }
+            img { src: "{url}", alt: "{photo.name}", draggable: "false",
+                onload: move |_| loaded.set(true), onerror: move |_| failed.set(true) }
+        }
+        if photo.is_video {
+            span { class: "video-badge day-big-badge", Icon { name: "play" } "Vidéo" }
         }
     }
 }

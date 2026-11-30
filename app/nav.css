@@ -114,3 +114,51 @@
 .friends-row .story-label { color: var(--muted); }
 .friends-row .story-bubble:first-child .story-label { color: var(--text); }
 .friends-row .friend-bubble .avatar .presence { border-color: var(--surface); }
+
+/* ---------- 0.7.0: "Ce jour-là" home card ---------- */
+.day-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  padding: 14px 0 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  animation: fade var(--dur-base) var(--ease-out);
+}
+.day-head { display: flex; align-items: center; justify-content: space-between; padding: 0 8px 0 16px; }
+.day-head h3 { font-size: 16px; }
+.day-head .icon { color: var(--muted); }
+.day-year { display: flex; flex-direction: column; gap: 6px; }
+.day-year-head { display: flex; align-items: baseline; gap: 8px; padding: 0 16px; font-size: 13px; }
+.day-year-head span { color: var(--muted); font-variant-numeric: tabular-nums; }
+.day-strip {
+  display: flex;
+  gap: 6px;
+  padding: 0 16px;
+  overflow-x: auto;
+  scroll-snap-type: x proximity;
+  scrollbar-width: none;
+}
+.day-strip::-webkit-scrollbar { display: none; }
+.day-thumb {
+  position: relative;
+  flex: none;
+  width: 96px;
+  height: 96px;
+  padding: 0;
+  overflow: hidden;
+  border-radius: 12px;
+  background: var(--line);
+  scroll-snap-align: start;
+  transition: transform var(--dur-instant) var(--ease-out);
+}
+.day-thumb:active { transform: scale(var(--press-scale)); }
+.day-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.day-stage > * { grid-area: 1 / 1; }
+.day-stage .hint { color: #fff; opacity: .75; }
+.day-wait { width: 28px; height: 28px; }
+.day-big-badge { left: 50%; bottom: 28px; transform: translateX(-50%); font-size: 13px; padding: 4px 10px; }
+@media (hover: hover) and (pointer: fine) {
+  .day-thumb:hover { filter: brightness(1.06); }
+}

@@ -26,11 +26,22 @@ services:
       FILEBROWSER_URL: ${FILEBROWSER_URL:-}
       # Camera-backup folder; {user} is the FileBrowser account name. Empty = /backups/photos/{user}.
       PHOTOS_FOLDER: ${PHOTOS_FOLDER:-}
+      # Automatic encrypted backups (README "Backups"). BACKUP_KEY: 64 hex characters from
+      # `chat-server backup-key`; keep a copy away from this machine. Empty disables them.
+      BACKUP_DIR: ${BACKUP_KEY:+/backups}
+      BACKUP_KEY: ${BACKUP_KEY:-}
+      BACKUP_HOUR: ${BACKUP_HOUR:-4}
+      BACKUP_KEEP_DAILY: ${BACKUP_KEEP_DAILY:-7}
+      BACKUP_KEEP_WEEKLY: ${BACKUP_KEEP_WEEKLY:-4}
     networks:
       - default
       - goofysound
     volumes:
       - data:/data
+      # Host folder, owned by uid 10001 (the server's user); sync it off-site if you can.
+      - ${BACKUP_HOST_DIR:-${HOME}/goofychat-backups/auto}:/backups
+      # Local time for BACKUP_HOUR.
+      - /etc/localtime:/etc/localtime:ro
     ports:
       # LAN address used by Nginx Proxy Manager. Do not forward this port on the router.
       - "${LAN_IP}:8880:8080"

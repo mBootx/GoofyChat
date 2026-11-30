@@ -69,6 +69,8 @@ pub fn Icon(name: &'static str) -> Element {
         "reply" => "M9 17l-5-5 5-5M4 12h11a5 5 0 0 1 5 5v2",
         "undo" => "M3 7v6h6M21 17a9 9 0 0 0-15-6.7L3 13",
         "crop" => "M6 2v14a2 2 0 0 0 2 2h14M18 22V8a2 2 0 0 0-2-2H2",
+        // 0.7.0
+        "pin" => "M12 17v5M9 10.8a2 2 0 0 1-1.1 1.8l-1.8.9A2 2 0 0 0 5 15.2V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.8a2 2 0 0 0-1.1-1.8l-1.8-.9A2 2 0 0 1 15 10.8V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z",
         // Profile editor categories
         "user" => "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z",
         "info" => "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM12 16v-4M12 8h.01",
@@ -322,9 +324,61 @@ pub fn summary(body: &str, mime: Option<&str>, deleted: bool) -> String {
     }
 }
 
+/// "a, b et c"
+fn join_names(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} et {last}", rest.join(", ")),
+    }
+}
+
+/// 0.7.0: the sentence of a system line ("Léa a ajouté Max et Zoé"), or none for an
+/// ordinary message. `me` is the caller, who is addressed as "Vous"; 0 names everybody.
+pub fn system_text(message: &proto::Message, me: i64) -> Option<String> {
+    use proto::SystemEvent;
+    let event = message.system.as_ref()?;
+    let you = message.sender.id == me;
+    // "Léa a <past>" / "Vous avez <past>"
+    let say = |past: &str| {
+        if you {
+            format!("Vous avez {past}")
+        } else {
+            format!("{} a {past}", message.sender.display_name)
+        }
+    };
+    Some(match event {
+        SystemEvent::Added { users } => {
+            let others: Vec<String> =
+                users.iter().filter(|u| u.id != me).map(|u| u.display_name.clone()).collect();
+            if others.len() < users.len() {
+                let mut text = format!("{} vous a ajouté", message.sender.display_name);
+                if !others.is_empty() {
+                    text.push_str(&format!(" ainsi que {}", join_names(&others)));
+                }
+                text
+            } else {
+                say(&format!("ajouté {}", join_names(&others)))
+            }
+        }
+        SystemEvent::Left => say("quitté le groupe"),
+        SystemEvent::Pinned { .. } => say("épinglé un message"),
+        SystemEvent::Unpinned => say("retiré le message épinglé"),
+    })
+}
+
 /// [`summary`] of a whole message, naming a shared song. 0.5.0: a sticker is "Sticker"; a
-/// reply to a note is its text (or "Réponse à une note" without text).
+/// reply to a note is its text (or "Réponse à une note" without text). System lines read
+/// as their sentence, naming everybody; see [`message_summary_as`].
 pub fn message_summary(message: &proto::Message) -> String {
+    message_summary_as(message, 0)
+}
+
+/// [`message_summary`] for the user `me`, who is addressed as "Vous" in system lines.
+pub fn message_summary_as(message: &proto::Message, me: i64) -> String {
+    if let Some(text) = system_text(message, me) {
+        return text;
+    }
     if message.deleted {
         return summary("", None, true);
     }

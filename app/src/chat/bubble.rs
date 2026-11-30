@@ -237,11 +237,16 @@ fn person_name(ctx: Ctx, id: i64) -> String {
 #[component]
 fn NoteQuoteLine(note: NoteQuote) -> Element {
     let ctx = use_context::<Ctx>();
+    // 0.7.0: a reaction is the emoji alone; the sibling `.text` is enlarged by CSS.
+    let reaction = note.reaction;
     let label = if note.user_id == ctx.my_id() {
-        "A répondu à ta note".to_string()
+        if reaction { "A réagi à ta note" } else { "A répondu à ta note" }.to_string()
     } else {
         match person_name(ctx, note.user_id) {
-            name if name.is_empty() => "Réponse à une note".to_string(),
+            name if name.is_empty() => {
+                if reaction { "Réaction à une note".to_string() } else { "Réponse à une note".to_string() }
+            }
+            name if reaction => format!("Réaction à la note de {name}"),
             name => format!("Réponse à la note de {name}"),
         }
     };
@@ -253,7 +258,7 @@ fn NoteQuoteLine(note: NoteQuote) -> Element {
     };
     let text = note.text.trim().to_string();
     rsx! {
-        div { class: "note-quote",
+        div { class: if reaction { "note-quote reaction" } else { "note-quote" },
             span { class: "nq-label", Icon { name: "note" } "{label}" }
             if !text.is_empty() || extra.is_some() {
                 div { class: "nq-bubble",
@@ -337,7 +342,16 @@ pub enum MenuAction {
 /// Menu opened by a long press (or right click) at the press point: reactions, reply,
 /// mention, copy, edit and delete.
 #[component]
-pub fn MessageMenu(message: Message, x: f64, y: f64, locked: bool, on_close: EventHandler<()>, on_action: EventHandler<MenuAction>) -> Element {
+pub fn MessageMenu(
+    message: Message,
+    x: f64,
+    y: f64,
+    locked: bool,
+    /// This is the conversation's pinned message.
+    pinned: bool,
+    on_close: EventHandler<()>,
+    on_action: EventHandler<MenuAction>,
+) -> Element {
     let ctx = use_context::<Ctx>();
     let me = ctx.my_id();
     let mut confirm_delete = use_signal(|| false);
@@ -385,6 +399,19 @@ pub fn MessageMenu(message: Message, x: f64, y: f64, locked: bool, on_close: Eve
                         onclick: { let m = m.clone(); move |_| on_action.call(MenuAction::Mention(m.clone())) },
                         Icon { name: "at" } "Mentionner"
                     }
+                }
+            }
+            if !locked && !m.deleted && m.system.is_none() {
+                button { class: "msg-menu-item", role: "menuitem",
+                    onclick: {
+                        let (conversation, id) = (m.conversation_id, m.id);
+                        move |_| {
+                            super::pins::set_pin(ctx, conversation, (!pinned).then_some(id));
+                            on_close.call(());
+                        }
+                    },
+                    Icon { name: "pin" }
+                    if pinned { "Désépingler" } else { "Épingler" }
                 }
             }
             if !copy_text.is_empty() && !m.deleted {

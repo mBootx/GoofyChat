@@ -14,7 +14,7 @@ use axum::{
     response::Response,
     Json,
 };
-use proto::{ImportPhoto, Media, Photo, PhotoPage};
+use proto::{limits, ImportPhoto, Media, OnThisDay, Photo, PhotoPage, YearPhotos};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -449,7 +449,7 @@ fn key_user(state: &AppState, path: &str, key: &str) -> Option<i64> {
 
 fn ym_of_date(date: &str) -> Option<u32> {
     let bytes = date.as_bytes();
-    if date.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+    if date.len() != 10 || !date.is_ascii() || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;
     }
     let (y, m) = (num(&date[0..4])?, num(&date[5..7])?);
@@ -536,12 +536,111 @@ pub async fn list_photos(
     Ok(Json(PhotoPage { photos, next }))
 }
 
+/// Year, month, day of a day count since 1970-01-01 (inverse of [`days_from_civil`]).
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
+}
+
+/// `(year, month, day)` of a Unix time in milliseconds shifted by `tz` minutes.
+fn local_date(millis: i64, tz: i64) -> (i64, i64, i64) {
+    civil_from_days((millis + tz * 60_000).div_euclid(86_400_000))
+}
+
+/// A real `YYYY-MM-DD` date.
+fn parse_date(date: &str) -> Option<(i64, i64, i64)> {
+    ym_of_date(date)?;
+    let (y, m, d) = (num(&date[0..4])?, num(&date[5..7])?, num(&date[8..10])?);
+    (civil_from_days(days_from_civil(y, m, d)) == (y, m, d)).then_some((y, m, d))
+}
+
+#[derive(Deserialize)]
+pub struct OnThisDayQuery {
+    date: Option<String>,
+    /// Minutes east of UTC.
+    tz: Option<i64>,
+}
+
+/// "Ce jour-là": the photos taken on the given day and month in each of the last years.
+pub async fn on_this_day(
+    State(state): State<AppState>,
+    Auth(user): Auth,
+    Query(query): Query<OnThisDayQuery>,
+) -> Result<Json<OnThisDay>> {
+    require_photos(&state)?;
+    let tz = query.tz.unwrap_or(0);
+    if !(-14 * 60..=14 * 60).contains(&tz) {
+        return Err(bad("Fuseau horaire invalide."));
+    }
+    let (year, month, day) = match query.date.as_deref().map(str::trim) {
+        None | Some("") => local_date(now_ms(), tz),
+        Some(date) => parse_date(date).ok_or_else(|| bad("Date invalide."))?,
+    };
+    let date = format!("{year:04}-{month:02}-{day:02}");
+    let cache_key = (user.id, format!("{date}/{tz}"));
+    if let Some((at, found)) = state.on_this_day.lock().unwrap().get(&cache_key) {
+        if at.elapsed() < Duration::from_secs(3600) {
+            return Ok(Json(found.clone()));
+        }
+    }
+    if !state.allow(user.id.to_string(), "photos-day", 30, Duration::from_secs(60)) {
+        return Err(Error(StatusCode::TOO_MANY_REQUESTS, "Doucement ! Patientez un instant.".into()));
+    }
+    let root = session(&state, user.id).await?.root;
+    let all = months(&state, user.id, &root).await?;
+    let mut years = Vec::new();
+    for years_ago in 1..=i64::from(limits::ON_THIS_DAY_YEARS) {
+        let past = year - years_ago;
+        let ym = (past * 100 + month) as u32;
+        let mut items = Vec::new();
+        for folder in all.iter().filter(|m| m.ym == ym) {
+            let Some(listing) = list(&state, user.id, &folder.path).await? else { continue };
+            for (name, size, modified) in listing.files {
+                let Some(mime) = mime_of(&name) else { continue };
+                let taken = taken(ym, modified);
+                if local_date(taken, tz) != (past, month, day) {
+                    continue;
+                }
+                let path = format!("{}/{name}", folder.path);
+                items.push(Photo {
+                    key: photo_key(&state, user.id, &path),
+                    is_video: mime.starts_with("video/"),
+                    taken,
+                    path,
+                    name,
+                    size,
+                });
+            }
+        }
+        items.sort_by(|a, b| b.taken.cmp(&a.taken).then_with(|| a.path.cmp(&b.path)));
+        items.truncate(limits::ON_THIS_DAY_PER_YEAR);
+        if !items.is_empty() {
+            years.push(YearPhotos { year: past as i32, years_ago: years_ago as i32, photos: items });
+        }
+    }
+    let result = OnThisDay { date, years };
+    let mut cache = state.on_this_day.lock().unwrap();
+    cache.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(3600));
+    cache.insert(cache_key, (Instant::now(), result.clone()));
+    Ok(Json(result))
+}
+
 #[derive(Deserialize)]
 pub struct ThumbQuery {
     #[serde(default)]
     path: String,
     #[serde(default)]
     k: String,
+    /// `large` for the full-screen view.
+    #[serde(default)]
+    size: String,
 }
 
 pub async fn thumb(State(state): State<AppState>, Query(query): Query<ThumbQuery>) -> Result<Response> {
@@ -554,6 +653,8 @@ pub async fn thumb(State(state): State<AppState>, Query(query): Query<ThumbQuery
     let root = session(&state, user).await?.root;
     check_path(&root, &query.path)?;
     let path = query.path.as_str();
+    let large = query.size == "large";
+    let size = if large { "large" } else { "small" };
     let mut response = None;
     for route in ["/api/resources/preview", "/api/preview"] {
         let url = format!("{}{route}", base(&state));
@@ -561,7 +662,7 @@ pub async fn thumb(State(state): State<AppState>, Query(query): Query<ThumbQuery
             client.get(&url).query(&[
                 ("source", s.source.as_str()),
                 ("path", path),
-                ("size", "small"),
+                ("size", size),
                 ("inline", "true"),
             ])
         })
@@ -583,7 +684,7 @@ pub async fn thumb(State(state): State<AppState>, Query(query): Query<ThumbQuery
         .trim()
         .to_lowercase();
     let mime = safe_image(&mime).ok_or_else(unsupported_image)?;
-    let bytes = read_limited(response, 5 << 20).await.ok_or_else(unreachable)?;
+    let bytes = read_limited(response, if large { 16 << 20 } else { 5 << 20 }).await.ok_or_else(unreachable)?;
     image_response(mime, bytes)
 }
 
@@ -689,6 +790,21 @@ mod unit {
         ] {
             assert!(check_path(root, bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn dates_round_trip() {
+        for (y, m, d) in [(1970, 1, 1), (2000, 2, 29), (2024, 12, 31), (2026, 9, 15), (1969, 12, 31)] {
+            assert_eq!(civil_from_days(days_from_civil(y, m, d)), (y, m, d));
+        }
+        // 23:30 UTC is already the next day two hours east.
+        let late = parse_time("2025-09-15T23:30:00Z").unwrap();
+        assert_eq!(local_date(late, 0), (2025, 9, 15));
+        assert_eq!(local_date(late, 120), (2025, 9, 16));
+        assert_eq!(local_date(late, -600), (2025, 9, 15));
+        assert_eq!(parse_date("2026-02-29"), None);
+        assert_eq!(parse_date("2024-02-29"), Some((2024, 2, 29)));
+        assert_eq!(parse_date("2026-9-1"), None);
     }
 
     #[test]

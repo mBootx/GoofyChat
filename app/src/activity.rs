@@ -117,9 +117,18 @@ fn MembersPane(conversation: Conversation) -> Element {
     let mut members = conversation.members.clone();
     let online: Vec<i64> = members.iter().filter(|u| u.id == me || ctx.is_online(u.id)).map(|u| u.id).collect();
     members.sort_by_key(|u| (!online.contains(&u.id), u.display_name.to_lowercase()));
+    // 0.7.0: friends can be added to the group from here.
+    let mut adding = use_signal(|| false);
     rsx! {
         div { class: "pane-head",
             h3 { "Membres — {members.len()}" }
+            button { class: "icon", title: "Ajouter des membres", aria_label: "Ajouter des membres",
+                onclick: move |_| adding.set(true),
+                Icon { name: "userplus" }
+            }
+        }
+        if adding() {
+            crate::chat::AddMembers { conversation: conversation.clone(), on_close: move |_| adding.set(false) }
         }
         div { class: "pane-list",
             for u in members {

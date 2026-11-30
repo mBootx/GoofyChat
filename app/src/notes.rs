@@ -225,6 +225,19 @@ fn close(ctx: Ctx, mut closing: Signal<bool>) {
     ctx.close_overlay();
 }
 
+/// Posts `message` in the one-to-one conversation with a note's author, creating it when
+/// needed. True when it was sent.
+async fn send_to_author(ctx: Ctx, author: i64, message: NewMessage) -> bool {
+    let conversation = match friends::direct_with(ctx, author) {
+        Some(id) => Some(id),
+        None => create_direct(ctx, author).await,
+    };
+    match conversation {
+        Some(id) => chat::post_message(ctx, id, message).await,
+        None => false,
+    }
+}
+
 /// `DELETE /api/notes`. True when it is gone.
 async fn delete_note(ctx: Ctx) -> bool {
     match api::delete(&ctx.token(), "/api/notes").await {
@@ -1056,6 +1069,7 @@ pub fn NoteViewer(user_id: i64) -> Element {
     let mut busy = use_signal(|| false);
     let mut reply = use_signal(String::new);
     let mut muted = use_signal(|| false);
+    let mut popped = use_signal(|| None::<&'static str>);
 
     // The song plays while the note is open; a clip plays with its own sound instead.
     use_hook(move || {
@@ -1083,19 +1097,33 @@ pub fn NoteViewer(user_id: i64) -> Element {
         }
         busy.set(true);
         spawn(async move {
-            let conversation = match friends::direct_with(ctx, user_id) {
-                Some(id) => Some(id),
-                None => create_direct(ctx, user_id).await,
-            };
-            let sent = match conversation {
-                Some(id) => {
-                    let message = NewMessage { body, note_user_id: Some(user_id), ..Default::default() };
-                    chat::post_message(ctx, id, message).await
-                }
-                None => false,
-            };
-            if sent {
+            let message = NewMessage { body, note_user_id: Some(user_id), ..Default::default() };
+            if send_to_author(ctx, user_id, message).await {
                 ctx.notify("Réponse envoyée");
+                close(ctx, closing);
+            } else {
+                busy.set(false);
+            }
+        });
+    };
+    // 0.7.0: one tap on an emoji reacts to the note without opening the keyboard.
+    let mut react = move |emoji: &'static str| {
+        if *busy.peek() {
+            return;
+        }
+        busy.set(true);
+        spawn(async move {
+            let message = NewMessage {
+                body: emoji.to_string(),
+                note_user_id: Some(user_id),
+                note_reaction: true,
+                ..Default::default()
+            };
+            if send_to_author(ctx, user_id, message).await {
+                popped.set(Some(emoji));
+                ctx.notify("Réaction envoyée");
+                // Let the emoji pop be seen before the viewer leaves.
+                TimeoutFuture::new(750).await;
                 close(ctx, closing);
             } else {
                 busy.set(false);
@@ -1138,6 +1166,9 @@ pub fn NoteViewer(user_id: i64) -> Element {
     rsx! {
         div { class: "notes-viewer", onclick: move |_| close(ctx, closing),
             div { class: "notes-card", onclick: move |e| e.stop_propagation(),
+                if let Some(emoji) = popped() {
+                    span { class: "notes-react-pop", aria_hidden: "true", "{emoji}" }
+                }
                 div { class: "notes-card-top",
                     span { class: "notes-grip" }
                     button { class: "icon", title: "Fermer", onclick: move |_| close(ctx, closing), Icon { name: "hangup" } }
@@ -1197,6 +1228,15 @@ pub fn NoteViewer(user_id: i64) -> Element {
                     }
                     p { class: "notes-caption", "Visible par tes amis {left}" }
                 } else {
+                    div { class: "notes-reactions", role: "group", aria_label: "Réagir à la note",
+                        for emoji in proto::REACTIONS {
+                            button { key: "{emoji}", class: "notes-react", r#type: "button",
+                                title: "Réagir avec {emoji}", aria_label: "Réagir avec {emoji}", disabled: working,
+                                onclick: move |_| react(emoji),
+                                "{emoji}"
+                            }
+                        }
+                    }
                     div { class: "notes-reply",
                         input { id: REPLY_ID, placeholder: "Répondre à {first}…", value: "{reply}",
                             aria_label: "Réponse", autocomplete: "off", disabled: working,

@@ -175,6 +175,8 @@ class ChatService : Service() {
         when (event.optString("type")) {
             "message" -> {
                 val message = event.getJSONObject("message")
+                // 0.7.0: system lines (member added, message pinned...) never notify.
+                if (!message.isNull("system")) return
                 val sender = message.getJSONObject("sender")
                 if (MainActivity.visible || sender.getString("id") == me) return
                 val senderName = sender.getString("display_name")

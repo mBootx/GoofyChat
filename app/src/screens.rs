@@ -96,10 +96,10 @@ pub fn title(conversation: &Conversation, me: i64) -> String {
         .unwrap_or_default()
 }
 
-fn preview(c: &Conversation) -> String {
+fn preview(c: &Conversation, me: i64) -> String {
     match &c.last_message {
         None => "Aucun message".into(),
-        Some(m) => ui::message_summary(m),
+        Some(m) => ui::message_summary_as(m, me),
     }
 }
 
@@ -196,7 +196,7 @@ fn ConversationRow(conversation: Conversation, active: bool) -> Element {
                         "{c.name}"
                     }
                 }
-                div { class: "sub", "{preview(&c)}" }
+                div { class: "sub", "{preview(&c, me)}" }
                 if let Some(t) = &track {
                     div { class: "listening", "{activity::line(t)}" }
                 }

@@ -151,6 +151,17 @@ kbd { font: 600 12px/1 system-ui, sans-serif; padding: 3px 6px; border-radius: 6
 .switch.on { background: var(--accent); }
 .switch.on::after { transform: translateX(18px); }
 .version-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+/* Settings: installed version, manual update check, changelog. */
+.version-card { display: flex; flex-direction: column; gap: 12px; padding: 14px; border-radius: 14px; background: var(--panel, #ffffff0d); border: 1px solid var(--line, #ffffff14); }
+.version-main { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.version-main > svg { flex: none; width: 28px; height: 28px; color: var(--accent); }
+.version-name { font-weight: 600; font-size: 1.05em; }
+.version-status { padding: 8px 12px; border-radius: 10px; font-size: .92em; background: #ffffff0f; animation: fade var(--dur-fast) var(--ease-out); }
+.version-status.ok { background: color-mix(in srgb, #3ccf7e 16%, transparent); }
+.version-status.new { background: color-mix(in srgb, var(--accent) 20%, transparent); }
+.version-status.bad { background: color-mix(in srgb, #ff5a5f 16%, transparent); }
+.version-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.version-actions > button { min-height: 44px; flex: 1 1 auto; }
 
 /* Update offer. */
 .update { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); z-index: 35; width: min(560px, calc(100% - 24px));

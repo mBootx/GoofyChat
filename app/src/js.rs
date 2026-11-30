@@ -105,6 +105,9 @@ extern "C" {
     pub async fn set_autostart(enabled: bool) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = appVersion)]
     pub async fn app_version() -> JsValue;
+    /// Manual update check: JSON `{status, version, url}` (see `checkUpdateNow` in bridge.js).
+    #[wasm_bindgen(js_name = checkUpdateNow)]
+    pub async fn check_update_now() -> JsValue;
 
     // ---- calls and recording, extras ----
 

@@ -38,7 +38,11 @@ CREATE TABLE IF NOT EXISTS conversations (
     name       TEXT NOT NULL DEFAULT '',
     is_group   INTEGER NOT NULL,
     direct_key TEXT UNIQUE,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    -- 0.7.0: the pinned message (not a foreign key: it can vanish with its author).
+    pinned_message_id INTEGER,
+    pinned_by         INTEGER,
+    pinned_at         INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS members (
@@ -85,7 +89,9 @@ CREATE TABLE IF NOT EXISTS messages (
     -- 0.6.0: temporary 24h large file (up to 1 GB).
     temp_file_id    TEXT,
     temp_file_name  TEXT,
-    temp_file_size  INTEGER
+    temp_file_size  INTEGER,
+    -- 0.7.0: JSON of proto::SystemEvent for a line written by the server (body is empty).
+    system          TEXT
 );
 
 -- goofysound (Navidrome) account of a user: never the password, only a

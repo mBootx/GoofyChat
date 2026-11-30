@@ -65,6 +65,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/conversations/{id}/messages", get(messages::history).post(messages::send))
         .route("/api/conversations/{id}/read", post(messages::mark_read))
         .route("/api/conversations/{id}/leave", post(leave))
+        .route("/api/conversations/{id}/members", post(add_members))
+        .route("/api/conversations/{id}/pin", put(messages::pin))
         .route("/api/messages/{id}", put(messages::edit).delete(messages::delete))
         .route("/api/messages/{id}/reaction", put(messages::react))
         .route("/api/media", post(media::upload).layer(DefaultBodyLimit::max(upload_limit)))
@@ -85,6 +87,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/music/{id}/cover", get(music::cover))
         .route("/api/activity", get(music::activity))
         .route("/api/photos", get(photos::list_photos))
+        .route("/api/photos/on-this-day", get(photos::on_this_day))
         .route("/api/photos/thumb", get(photos::thumb))
         .route("/api/photos/import", post(photos::import))
         .route("/api/ice", get(ice))
@@ -149,7 +152,8 @@ async fn list_conversations(
     let rows: Vec<(i64, String, bool, i64, i64)> = sqlx::query_as(
         "SELECT c.id, c.name, c.is_group, c.created_at,
            (SELECT COUNT(*) FROM messages x WHERE x.conversation_id = c.id
-              AND x.id > me.last_read AND x.sender_id != me.user_id AND x.deleted = 0)
+              AND x.id > me.last_read AND x.sender_id != me.user_id AND x.deleted = 0
+              AND x.system IS NULL)
          FROM conversations c JOIN members me ON me.conversation_id = c.id
          WHERE me.user_id = ?",
     )
@@ -179,6 +183,7 @@ async fn list_conversations(
                 .await?;
         let last_message = messages::last(&state, id).await?;
         let activity = last_message.as_ref().map_or(created_at, |m| m.created_at);
+        let pinned = messages::pinned_of(&state, id).await?;
         list.push((
             activity,
             Conversation {
@@ -193,6 +198,7 @@ async fn list_conversations(
                     .map(|(user_id, message_id)| ReadMark { user_id, message_id })
                     .collect(),
                 locked,
+                pinned,
             },
         ));
     }
@@ -318,14 +324,87 @@ async fn leave(
     .await?
     .rows_affected()
         > 0;
+    // Those who stay see who left.
+    let line = if emptied {
+        None
+    } else {
+        Some(messages::insert_system(&mut tx, id, user.id, &SystemEvent::Left).await?)
+    };
     tx.commit().await?;
     if emptied {
         for (file,) in files {
             media::discard(&state, &file).await?;
         }
     }
+    if let Some(line) = line {
+        let remaining: Vec<i64> = members.iter().copied().filter(|&m| m != user.id).collect();
+        messages::announce(&state, &remaining, line).await?;
+    }
     state.send(&members, &ServerEvent::Conversation { id });
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Adds friends of the caller to a group. Already-members are skipped silently.
+async fn add_members(
+    State(state): State<AppState>,
+    Auth(user): Auth,
+    Path(id): Path<i64>,
+    Json(input): Json<AddMembers>,
+) -> Result<Json<Message>> {
+    let members = require_member(&state, id, user.id).await?;
+    let (is_group,): (bool,) = sqlx::query_as("SELECT is_group FROM conversations WHERE id = ?")
+        .bind(id)
+        .fetch_one(&state.db)
+        .await?;
+    if !is_group {
+        return Err(bad("On n'ajoute des membres qu'à un groupe."));
+    }
+    let mut added = input.user_ids;
+    added.sort_unstable();
+    added.dedup();
+    added.retain(|candidate| !members.contains(candidate));
+    if added.is_empty() {
+        return Err(bad("Choisissez au moins une personne à ajouter."));
+    }
+    if members.len() + added.len() > limits::GROUP_MEMBERS {
+        return Err(bad(&format!("Un groupe compte au plus {} membres.", limits::GROUP_MEMBERS)));
+    }
+    let mut users = Vec::with_capacity(added.len());
+    for &other in &added {
+        let row: UserRow = sqlx::query_as(&format!("SELECT {USER_COLS} FROM users u WHERE u.id = ?"))
+            .bind(other)
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or_else(|| bad("Utilisateur introuvable."))?;
+        if is_blocked(&state, user.id, other).await? {
+            return Err(Error(StatusCode::FORBIDDEN, "Impossible d'ajouter cette personne.".into()));
+        }
+        if !friends::are_friends(&state, user.id, other).await? {
+            return Err(Error(StatusCode::FORBIDDEN, "Vous ne pouvez ajouter que vos amis.".into()));
+        }
+        users.push(User::from(row));
+    }
+    if !state.allow(user.id.to_string(), "add-members", 30, Duration::from_secs(3600)) {
+        return Err(Error(StatusCode::TOO_MANY_REQUESTS, "Trop d'ajouts, patientez.".into()));
+    }
+    let mut tx = state.db.begin().await?;
+    // Newcomers start with nothing unread: they can scroll the history if they want.
+    for &other in &added {
+        sqlx::query(
+            "INSERT INTO members (conversation_id, user_id, last_read)
+             VALUES (?1, ?2, (SELECT COALESCE(MAX(id), 0) FROM messages WHERE conversation_id = ?1))",
+        )
+        .bind(id)
+        .bind(other)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let line = messages::insert_system(&mut tx, id, user.id, &SystemEvent::Added { users }).await?;
+    tx.commit().await?;
+    let everyone: Vec<i64> = members.iter().chain(&added).copied().collect();
+    state.send(&everyone, &ServerEvent::Conversation { id });
+    let message = messages::announce(&state, &everyone, line).await?;
+    Ok(Json(message))
 }
 
 /// Time-limited TURN credentials (coturn "use-auth-secret" scheme).

@@ -3,7 +3,7 @@
 use crate::{js, local_store, ui::Icon};
 use dioxus::prelude::*;
 
-pub const APP_VERSION: &str = "0.6.1";
+pub const APP_VERSION: &str = "0.6.2";
 const SEEN_KEY: &str = "goofychat.changelog_seen";
 
 pub struct Release {
@@ -14,6 +14,19 @@ pub struct Release {
 }
 
 pub const CHANGELOG: &[Release] = &[
+    Release {
+        version: "0.6.2",
+        date: "2026-11-30",
+        title: "Groupes, épingles & souvenirs",
+        items: &[
+            ("Ajouter des membres", "Invitez vos amis dans un groupe existant depuis ses infos. Une ligne l'annonce à tout le monde."),
+            ("Messages épinglés", "Épinglez un message en haut d'une discussion ; touchez-le pour y revenir, même s'il est ancien."),
+            ("Réagir aux notes", "Envoyez un emoji sur la note d'un ami : il le reçoit dans votre discussion privée."),
+            ("Ce jour-là", "L'accueil montre vos photos SelfHost-hub prises le même jour les années précédentes."),
+            ("Mises à jour", "Les Réglages affichent la version installée et permettent de chercher une mise à jour à tout moment, aussi sur Android."),
+            ("Sauvegardes automatiques", "Le serveur sauvegarde chaque nuit toutes les discussions et fichiers, chiffrés, et vérifie chaque sauvegarde."),
+        ],
+    },
     Release {
         version: "0.6.1",
         date: "2026-11-29",

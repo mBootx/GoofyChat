@@ -1,6 +1,7 @@
 mod account;
 mod api;
 mod auth;
+mod backup;
 mod error;
 mod friends;
 mod imaging;
@@ -28,6 +29,11 @@ use std::net::SocketAddr;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
+    // `chat-server backup-key | backup-now | backup-restore …` (see backup.rs).
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(result) = backup::cli(&args).await {
+        return result.map_err(Into::into);
+    }
     let config = state::Config::from_env();
     let addr: SocketAddr = std::env::var("BIND")
         .unwrap_or_else(|_| "0.0.0.0:8080".into())
@@ -45,6 +51,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     tokio::spawn(music::activity_loop(state.clone()));
     tokio::spawn(stories::expire_loop(state.clone()));
+    match backup::Settings::from_env() {
+        Ok(Some(settings)) => {
+            tokio::spawn(backup::backup_loop(state.clone(), settings));
+        }
+        Ok(None) => tracing::warn!("BACKUP_DIR is empty: no automatic backups"),
+        Err(e) => tracing::error!("automatic backups disabled: {e}"),
+    }
     if state.has_worker() {
         // The stories worker's API, on its own port that compose never publishes.
         let worker_addr: SocketAddr = state.config.worker_bind.parse()?;

@@ -220,8 +220,43 @@ export async function setAutostart(enabled) {
   try { await invoke("set_autostart", { enabled }); } catch (e) { throw String(e); }
 }
 export async function appVersion() {
+  if (android) {
+    try { return String(window.GoofyNative.appVersion?.() || ""); } catch { return ""; }
+  }
   if (!tauri) return "";
   try { return String(await invoke("app_version")); } catch { return ""; }
+}
+
+// Manual check from the settings, as JSON {status, version, url}: status "update",
+// "latest", "downloading" (Android, already installing), "error" (offline, rate
+// limited) or "none" (no updater: plain browser). On Android the native dialog
+// offers the install; on desktop the caller shows the update banner.
+export async function checkUpdateNow() {
+  const out = (status, version = "", url = "") => JSON.stringify({ status, version, url });
+  if (tauri) {
+    try {
+      const found = await invoke("check_update");
+      return found ? out("update", found.version, found.url) : out("latest");
+    } catch {
+      return out("error");
+    }
+  }
+  if (android && window.GoofyNative?.checkUpdate) {
+    return new Promise((resolve) => {
+      const done = (status, version) => {
+        clearTimeout(timer);
+        window.__goofyUpdateResult = null;
+        resolve(out(status, version));
+      };
+      const timer = setTimeout(() => done("error"), 20000);
+      window.__goofyUpdateResult = (answer) => {
+        const [status, version = ""] = String(answer).split(":");
+        done(status, version);
+      };
+      try { window.GoofyNative.checkUpdate(); } catch { done("error"); }
+    });
+  }
+  return out("none");
 }
 
 // Ring tone for incoming calls while the call screen is shown (look.js plays

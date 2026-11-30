@@ -4,6 +4,8 @@
 
 mod bubble;
 mod composer;
+mod members;
+mod pins;
 
 use crate::{
     api, js,
@@ -13,6 +15,7 @@ use crate::{
     Ctx, Screen,
 };
 use bubble::{Bubble, MenuAction, MessageMenu};
+pub(crate) use members::AddMembers;
 use dioxus::core::spawn_forever;
 use dioxus::prelude::*;
 use futures_util::StreamExt;
@@ -56,6 +59,10 @@ pub(crate) async fn post_message(ctx: Ctx, id: i64, message: NewMessage) -> bool
 /// A message mentioning the user is announced even then (as a toast inside the window),
 /// unless its conversation is open and active.
 pub fn announce(ctx: Ctx, message: &Message) {
+    // System lines (member added, message pinned...) never notify.
+    if message.system.is_some() {
+        return;
+    }
     let group = ctx
         .conversations
         .peek()
@@ -92,7 +99,7 @@ pub fn row_status(conversation: &Conversation, me: i64) -> Option<String> {
     if conversation.locked {
         return None;
     }
-    let last = conversation.last_message.as_ref().filter(|m| m.sender.id == me && !m.deleted)?;
+    let last = conversation.last_message.as_ref().filter(|m| m.sender.id == me && !m.deleted && m.system.is_none())?;
     let seen = conversation
         .members
         .iter()
@@ -106,6 +113,25 @@ pub fn row_status(conversation: &Conversation, me: i64) -> Option<String> {
     }
 }
 
+/// Loads the page of messages before the first one shown. False when nothing was added.
+async fn load_older(mut ctx: Ctx, id: i64, mut exhausted: Signal<bool>) -> bool {
+    let Some(first) = ctx.messages.peek().first().map(|m| m.id) else { return false };
+    let path = format!("/api/conversations/{id}/messages?before={first}");
+    match api::get::<Vec<Message>>(&ctx.token(), &path).await {
+        Ok(mut list) => {
+            exhausted.set(list.len() < 50);
+            let added = !list.is_empty();
+            list.extend(ctx.messages.peek().iter().cloned());
+            ctx.messages.set(list);
+            added
+        }
+        Err(e) => {
+            ctx.fail(e);
+            false
+        }
+    }
+}
+
 /// Where the long-press menu is open: message id and press point.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Pressed {
@@ -116,14 +142,14 @@ struct Pressed {
 
 #[component]
 pub fn Chat(id: i64) -> Element {
-    let mut ctx = use_context::<Ctx>();
+    let ctx = use_context::<Ctx>();
     let me = ctx.my_id();
     let mut draft = use_signal(String::new);
     let recording = use_signal(|| false);
     let uploading = use_signal(|| false);
     // Full-screen photo: its URL and its 0.5.0 text/sticker layers.
     let mut viewer = use_signal(|| None::<(String, Vec<proto::Layer>)>);
-    let mut exhausted = use_signal(|| false);
+    let exhausted = use_signal(|| false);
     let mut replying = use_signal(|| None::<Message>);
     let mut editing = use_signal(|| None::<Message>);
     let mut pressed = use_signal(|| None::<Pressed>);
@@ -185,19 +211,16 @@ pub fn Chat(id: i64) -> Element {
     let menu_for = pressed().and_then(|p| messages.iter().find(|m| m.id == p.id && !m.deleted).cloned().map(|m| (m, p)));
 
     let older = move |_| {
-        let Some(first) = ctx.messages.peek().first().map(|m| m.id) else { return };
         spawn(async move {
-            let path = format!("/api/conversations/{id}/messages?before={first}");
-            match api::get::<Vec<Message>>(&ctx.token(), &path).await {
-                Ok(mut list) => {
-                    exhausted.set(list.len() < 50);
-                    list.extend(ctx.messages.peek().iter().cloned());
-                    ctx.messages.set(list);
-                }
-                Err(e) => ctx.fail(e),
-            }
+            load_older(ctx, id, exhausted).await;
         });
     };
+    // Pinned bar and "pinned" lines: scroll to the message, loading older pages if needed.
+    let jump = move |target: i64| {
+        spawn(async move { pins::jump_to(ctx, id, target, exhausted).await });
+    };
+    let pinned = conversation.as_ref().and_then(|c| c.pinned.clone());
+    let pinned_id = pinned.as_ref().map(|p| p.message.id);
 
     let act = move |action: MenuAction| {
         pressed.set(None);
@@ -399,6 +422,9 @@ pub fn Chat(id: i64) -> Element {
                 }
                 button { class: "icon", title: "Options", onclick: move |_| menu.set(true), Icon { name: "more" } }
             }
+            if let Some(pinned) = pinned {
+                pins::PinnedBar { pinned, locked, on_jump: jump }
+            }
             div { class: "messages", id: "messages",
                 if messages.len() >= 50 && !exhausted() {
                     button { class: "link", onclick: older, "Messages précédents" }
@@ -424,7 +450,11 @@ pub fn Chat(id: i64) -> Element {
                                 if new_day {
                                     div { class: "day", "{day}" }
                                 }
-                                Bubble { message: m.clone(), group, status, members: members.clone(), lifted, heart: pop, locked }
+                                if m.system.is_some() {
+                                    pins::SystemLine { message: m.clone(), on_jump: jump }
+                                } else {
+                                    Bubble { message: m.clone(), group, status, members: members.clone(), lifted, heart: pop, locked }
+                                }
                             }
                         }
                     }
@@ -452,7 +482,7 @@ pub fn Chat(id: i64) -> Element {
                 composer::Composer { id, draft, replying, editing, recording, uploading, panel, members: suggest }
             }
             if let Some((m, p)) = menu_for {
-                MessageMenu { key: "{m.id}", message: m, x: p.x, y: p.y, locked,
+                MessageMenu { key: "{m.id}", pinned: pinned_id == Some(m.id), message: m, x: p.x, y: p.y, locked,
                     on_close: move |_| pressed.set(None),
                     on_action: act,
                 }
@@ -505,6 +535,7 @@ fn ConversationMenu(conversation: Conversation, on_close: EventHandler<()>) -> E
     let me = ctx.my_id();
     let id = conversation.id;
     let mut confirm_leave = use_signal(|| false);
+    let mut adding = use_signal(|| false);
     let blocked: Vec<i64> = ctx.blocked.read().iter().map(|u| u.id).collect();
 
     let leave = move |_| {
@@ -522,9 +553,18 @@ fn ConversationMenu(conversation: Conversation, on_close: EventHandler<()>) -> E
         });
     };
 
+    if adding() {
+        return rsx! { AddMembers { conversation, on_close } };
+    }
     rsx! {
         div { class: "backdrop", onclick: move |_| on_close.call(()),
             div { class: "sheet", onclick: move |e| e.stop_propagation(),
+                if conversation.is_group {
+                    button { class: "action add-members-btn", onclick: move |_| adding.set(true),
+                        Icon { name: "userplus" }
+                        "Ajouter des membres"
+                    }
+                }
                 for u in conversation.members.iter().filter(|u| u.id != me).cloned() {
                     {
                         let is_blocked = blocked.contains(&u.id);

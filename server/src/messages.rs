@@ -2,7 +2,7 @@
 
 use crate::{
     api::{is_blocked, require_member},
-    auth::{now_ms, Auth},
+    auth::{now_ms, Auth, UserRow, USER_COLS},
     error::{bad, not_found, Error, Result},
     friends, media, mentions, music, notes,
     state::AppState,
@@ -60,6 +60,7 @@ struct MessageRow {
     temp_file_size: Option<i64>,
     tf_mime: Option<String>,
     tf_expires_at: Option<i64>,
+    system: Option<String>,
 }
 
 /// Builds the message; the state signs the track key.
@@ -135,6 +136,7 @@ impl From<MessageRow> for Message {
             layers: stickers::parse_layers(&r.layers),
             note: r.note_quote.and_then(|json| serde_json::from_str(&json).ok()),
             temp_file,
+            system: r.system.and_then(|json| serde_json::from_str(&json).ok()),
         }
     }
 }
@@ -148,7 +150,8 @@ const SELECT: &str = "SELECT m.id, m.conversation_id, m.body, m.created_at, m.de
     r.sticker AS reply_sticker,
     m.track_id, m.track_title, m.track_artist, m.track_album, m.track_duration, m.track_cover,
     m.sticker, m.layers, m.note_quote,
-    m.temp_file_id, m.temp_file_name, m.temp_file_size, tf.mime AS tf_mime, tf.expires_at AS tf_expires_at
+    m.temp_file_id, m.temp_file_name, m.temp_file_size, tf.mime AS tf_mime, tf.expires_at AS tf_expires_at,
+    m.system
     FROM messages m JOIN users u ON u.id = m.sender_id
     LEFT JOIN media f ON f.id = m.media_id
     LEFT JOIN temp_files tf ON tf.id = m.temp_file_id
@@ -202,6 +205,133 @@ pub async fn last(state: &AppState, conversation: i64) -> Result<Option<Message>
     let sql = format!("{SELECT} WHERE m.conversation_id = ? ORDER BY m.id DESC LIMIT 1");
     let rows: Vec<MessageRow> = sqlx::query_as(&sql).bind(conversation).fetch_all(&state.db).await?;
     Ok(with_reactions(state, rows).await?.pop())
+}
+
+/// Writes a system line (empty body, `actor` as sender) and returns its id. System lines
+/// are never unread and never mention anyone; the caller commits, then calls [`announce`].
+pub async fn insert_system(
+    conn: &mut sqlx::SqliteConnection,
+    conversation: i64,
+    actor: i64,
+    event: &SystemEvent,
+) -> Result<i64> {
+    let json = serde_json::to_string(event).map_err(crate::error::internal)?;
+    let id = sqlx::query(
+        "INSERT INTO messages (conversation_id, sender_id, body, created_at, system) VALUES (?, ?, '', ?, ?)",
+    )
+    .bind(conversation)
+    .bind(actor)
+    .bind(now_ms())
+    .bind(json)
+    .execute(conn)
+    .await?
+    .last_insert_rowid();
+    Ok(id)
+}
+
+/// Sends a stored system line to the members as a regular message event.
+pub async fn announce(state: &AppState, members: &[i64], message: i64) -> Result<Message> {
+    let message = by_id(state, message).await?;
+    state.send(members, &ServerEvent::Message { message: message.clone() });
+    Ok(message)
+}
+
+/// The pinned message of a conversation; none when unset or when it no longer exists
+/// (its author's account was deleted).
+pub async fn pinned_of(state: &AppState, conversation: i64) -> Result<Option<Pinned>> {
+    let row: Option<(Option<i64>, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT pinned_message_id, pinned_by, pinned_at FROM conversations WHERE id = ?",
+    )
+    .bind(conversation)
+    .fetch_optional(&state.db)
+    .await?;
+    let Some((Some(message_id), by, Some(at))) = row else {
+        return Ok(None);
+    };
+    let sql = format!("{SELECT} WHERE m.id = ? AND m.conversation_id = ? AND m.deleted = 0 AND m.system IS NULL");
+    let rows: Vec<MessageRow> =
+        sqlx::query_as(&sql).bind(message_id).bind(conversation).fetch_all(&state.db).await?;
+    let Some(message) = with_reactions(state, rows).await?.pop() else {
+        return Ok(None);
+    };
+    let by_row: Option<UserRow> = match by {
+        Some(by) => {
+            sqlx::query_as(&format!("SELECT {USER_COLS} FROM users u WHERE u.id = ?"))
+                .bind(by)
+                .fetch_optional(&state.db)
+                .await?
+        }
+        None => None,
+    };
+    let by = by_row.map(User::from).unwrap_or_else(|| message.sender.clone());
+    Ok(Some(Pinned { message, by, at }))
+}
+
+/// `PUT /api/conversations/{id}/pin`: pins a message (replacing the previous pin) or
+/// unpins with none. Writes a system line, except for a no-op.
+pub async fn pin(
+    State(state): State<AppState>,
+    Auth(user): Auth,
+    Path(id): Path<i64>,
+    Json(input): Json<PinMessage>,
+) -> Result<StatusCode> {
+    let members = require_member(&state, id, user.id).await?;
+    require_open(&state, id, &members, user.id).await?;
+    if !state.allow(user.id.to_string(), "pin", 30, Duration::from_secs(60)) {
+        return Err(slow_down());
+    }
+    let (current,): (Option<i64>,) = sqlx::query_as("SELECT pinned_message_id FROM conversations WHERE id = ?")
+        .bind(id)
+        .fetch_one(&state.db)
+        .await?;
+    let mut tx = state.db.begin().await?;
+    let event = match input.message_id {
+        Some(message_id) => {
+            let row: Option<(bool, bool)> = sqlx::query_as(
+                "SELECT deleted, system IS NOT NULL FROM messages WHERE id = ? AND conversation_id = ?",
+            )
+            .bind(message_id)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            match row {
+                None => return Err(bad("Message introuvable.")),
+                Some((true, _)) => return Err(bad("Ce message a été supprimé.")),
+                Some((_, true)) => return Err(bad("Ce message ne peut pas être épinglé.")),
+                Some(_) => {}
+            }
+            if current == Some(message_id) {
+                return Ok(StatusCode::NO_CONTENT);
+            }
+            sqlx::query(
+                "UPDATE conversations SET pinned_message_id = ?, pinned_by = ?, pinned_at = ? WHERE id = ?",
+            )
+            .bind(message_id)
+            .bind(user.id)
+            .bind(now_ms())
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            SystemEvent::Pinned { message_id }
+        }
+        None => {
+            if current.is_none() {
+                return Ok(StatusCode::NO_CONTENT);
+            }
+            sqlx::query(
+                "UPDATE conversations SET pinned_message_id = NULL, pinned_by = NULL, pinned_at = NULL WHERE id = ?",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            SystemEvent::Unpinned
+        }
+    };
+    let line = insert_system(&mut tx, id, user.id, &event).await?;
+    tx.commit().await?;
+    announce(&state, &members, line).await?;
+    state.send(&members, &ServerEvent::Conversation { id });
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Replaces the stored mentions of a message by those found in its body.
@@ -284,6 +414,7 @@ pub async fn send(
     let members = require_member(&state, id, user.id).await?;
     require_open(&state, id, &members, user.id).await?;
     let body = input.body.trim().to_string();
+    notes::check_reaction(&input, &body)?;
     // A sticker comes alone, from the sender's library.
     let sticker = input.sticker_id.is_some();
     if sticker
@@ -351,12 +482,12 @@ pub async fn send(
         None => None,
     };
     let note = match input.note_user_id {
-        Some(author) => Some(notes::quote_for_reply(&state, user.id, id, author).await?),
+        Some(author) => Some(notes::quote_for_reply(&state, user.id, id, author, input.note_reaction).await?),
         None => None,
     };
     if let Some(reply_to) = input.reply_to {
         // Quoting across conversations would leak the quoted text.
-        sqlx::query("SELECT 1 FROM messages WHERE id = ? AND conversation_id = ? AND deleted = 0")
+        sqlx::query("SELECT 1 FROM messages WHERE id = ? AND conversation_id = ? AND deleted = 0 AND system IS NULL")
             .bind(reply_to)
             .bind(id)
             .fetch_optional(&state.db)
@@ -429,6 +560,15 @@ pub async fn edit(
     if sticker || (track_id.is_some() && media_id.is_none() && temp_file_id.is_none()) {
         return Err(bad("Ce message ne peut pas être modifié."));
     }
+    // A reaction to a note is one emoji, not text.
+    let (reaction,): (i64,) =
+        sqlx::query_as("SELECT CAST(COALESCE(json_extract(note_quote, '$.reaction'), 0) AS INTEGER) FROM messages WHERE id = ?")
+            .bind(id)
+            .fetch_one(&state.db)
+            .await?;
+    if reaction != 0 {
+        return Err(bad("Ce message ne peut pas être modifié."));
+    }
     let body = input.body.trim().to_string();
     if body.chars().count() > 4000 {
         return Err(bad("Message trop long."));
@@ -456,14 +596,18 @@ pub async fn edit(
 
 /// The conversation, sender and members of a message the user can see.
 async fn visible(state: &AppState, message: i64, user: i64) -> Result<(i64, i64, Vec<i64>)> {
-    let found: Option<(i64, i64)> = sqlx::query_as(
-        "SELECT conversation_id, sender_id FROM messages WHERE id = ? AND deleted = 0",
+    let found: Option<(i64, i64, bool)> = sqlx::query_as(
+        "SELECT conversation_id, sender_id, system IS NOT NULL FROM messages WHERE id = ? AND deleted = 0",
     )
     .bind(message)
     .fetch_optional(&state.db)
     .await?;
-    let (conversation, sender) = found.ok_or_else(not_found)?;
+    let (conversation, sender, system) = found.ok_or_else(not_found)?;
     let members = require_member(state, conversation, user).await?;
+    // Checked after membership so strangers still see a plain 404.
+    if system {
+        return Err(bad("Ce message ne peut pas être modifié."));
+    }
     Ok((conversation, sender, members))
 }
 
@@ -472,7 +616,7 @@ pub async fn delete(
     Auth(user): Auth,
     Path(id): Path<i64>,
 ) -> Result<StatusCode> {
-    let (_, sender, members) = visible(&state, id, user.id).await?;
+    let (conversation, sender, members) = visible(&state, id, user.id).await?;
     if sender != user.id {
         return Err(Error(StatusCode::FORBIDDEN, "Vous ne pouvez supprimer que vos messages.".into()));
     }
@@ -494,12 +638,26 @@ pub async fn delete(
     sqlx::query("DELETE FROM layer_media WHERE message_id = ?").bind(id).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM reactions WHERE message_id = ?").bind(id).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM message_mentions WHERE message_id = ?").bind(id).execute(&mut *tx).await?;
+    // Deleting the pinned message clears the pin, without a system line.
+    let unpinned = sqlx::query(
+        "UPDATE conversations SET pinned_message_id = NULL, pinned_by = NULL, pinned_at = NULL
+         WHERE id = ? AND pinned_message_id = ?",
+    )
+    .bind(conversation)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
     tx.commit().await?;
     if let Some(media_id) = media_id {
         media::discard(&state, &media_id).await?;
     }
     let message = by_id(&state, id).await?;
     state.send(&members, &ServerEvent::Update { message });
+    if unpinned {
+        state.send(&members, &ServerEvent::Conversation { id: conversation });
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

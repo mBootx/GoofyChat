@@ -3,24 +3,121 @@
 
 use crate::{
     api, js,
-    ui::{Icon, Name, UserAvatar},
+    ui::{self, Icon, Name, UserAvatar},
     Ctx,
 };
 use dioxus::core::spawn_forever;
 use dioxus::prelude::*;
 use proto::DeleteAccount;
+use serde::Deserialize;
 
-/// Start with Windows, version and updates. Only inside the desktop app.
+/// Result of the manual update check (`checkUpdateNow` in bridge.js).
+#[derive(Deserialize)]
+struct CheckResult {
+    status: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    url: String,
+}
+
+#[derive(Clone, PartialEq)]
+enum Check {
+    Idle,
+    Checking,
+    Latest,
+    Found(String),
+    Downloading,
+    Failed,
+}
+
+/// Installed version, "Rechercher une mise à jour" and the changelog, on every platform.
+/// The phone and desktop apps check the latest GitHub release; a plain browser always
+/// runs the server's current version, so it has no button.
+#[component]
+fn VersionSettings() -> Element {
+    let mut ctx = use_context::<Ctx>();
+    let mut installed = use_signal(String::new);
+    let mut native = use_signal(|| false);
+    let mut state = use_signal(|| Check::Idle);
+    use_hook(move || {
+        spawn(async move {
+            let v = js::app_version().await.as_string().unwrap_or_default();
+            native.set(!v.is_empty());
+            installed.set(v);
+        });
+    });
+    let version = if installed().is_empty() { crate::changelog::APP_VERSION.to_string() } else { installed() };
+
+    let check = move |_| {
+        if *state.peek() == Check::Checking {
+            return;
+        }
+        state.set(Check::Checking);
+        spawn(async move {
+            let raw = js::check_update_now().await.as_string().unwrap_or_default();
+            let result = serde_json::from_str::<CheckResult>(&raw).ok();
+            let next = match result {
+                Some(r) if r.status == "update" => {
+                    // Desktop: the banner offers the install (Android shows its own dialog).
+                    if !r.url.is_empty() {
+                        ctx.update.set(Some(crate::Update { version: r.version.clone(), url: r.url }));
+                    }
+                    Check::Found(r.version)
+                }
+                Some(r) if r.status == "latest" => Check::Latest,
+                Some(r) if r.status == "downloading" => Check::Downloading,
+                _ => Check::Failed,
+            };
+            state.set(next);
+        });
+    };
+
+    let status = match state() {
+        Check::Idle => None,
+        Check::Checking => Some(("", "Recherche de mises à jour…".to_string())),
+        Check::Latest => Some(("ok", "Goofy Chat est à jour.".to_string())),
+        Check::Found(v) if v.is_empty() => Some(("new", "Une nouvelle version est disponible.".to_string())),
+        Check::Found(v) => Some(("new", format!("La version {v} est disponible."))),
+        Check::Downloading => Some(("", "Téléchargement de la mise à jour en cours…".to_string())),
+        Check::Failed => Some(("bad", "Vérification impossible. Vérifiez votre connexion et réessayez.".to_string())),
+    };
+
+    rsx! {
+        h3 { "Version & mises à jour" }
+        div { class: "version-card",
+            div { class: "version-main",
+                ui::Icon { name: "download" }
+                div {
+                    div { class: "version-name", "Goofy Chat {version}" }
+                    div { class: "hint",
+                        if native() { "Version installée sur cet appareil" } else { "Version web : toujours la plus récente" }
+                    }
+                }
+            }
+            if let Some((kind, text)) = status {
+                div { class: "version-status {kind}", role: "status", "{text}" }
+            }
+            div { class: "version-actions",
+                if native() {
+                    button { class: "primary", disabled: state() == Check::Checking, onclick: check,
+                        if state() == Check::Checking { "Recherche…" } else { "Rechercher une mise à jour" }
+                    }
+                }
+                button { class: "ghost", onclick: move |_| ctx.open_overlay(crate::Overlay::Changelog), "Voir les nouveautés" }
+            }
+        }
+    }
+}
+
+/// Start with Windows. Only inside the desktop app.
 #[component]
 fn DesktopSettings() -> Element {
-    let mut ctx = use_context::<Ctx>();
+    let ctx = use_context::<Ctx>();
     let mut autostart = use_signal(|| false);
-    let mut version = use_signal(String::new);
-    let mut checking = use_signal(|| false);
     use_hook(move || {
         spawn(async move {
             autostart.set(js::get_autostart().await.as_bool().unwrap_or(false));
-            version.set(js::app_version().await.as_string().unwrap_or_default());
         });
     });
 
@@ -30,21 +127,6 @@ fn DesktopSettings() -> Element {
             match js::set_autostart(wanted).await {
                 Ok(_) => autostart.set(wanted),
                 Err(e) => ctx.notify(e.as_string().unwrap_or_else(|| "Réglage impossible.".into())),
-            }
-        });
-    };
-
-    let check = move |_| {
-        if checking() {
-            return;
-        }
-        checking.set(true);
-        spawn(async move {
-            let found = js::check_update().await.as_string().unwrap_or_default();
-            checking.set(false);
-            match serde_json::from_str::<crate::Update>(&found) {
-                Ok(update) => ctx.update.set(Some(update)),
-                Err(_) => ctx.notify("Goofy Chat est à jour."),
             }
         });
     };
@@ -59,12 +141,6 @@ fn DesktopSettings() -> Element {
             span { class: if autostart() { "switch on" } else { "switch" } }
         }
         div { class: "hint", "Fermer la fenêtre garde Goofy Chat actif dans la zone de notification. Pour quitter, utilisez l'icône près de l'horloge." }
-        div { class: "version-row",
-            span { class: "hint", if version().is_empty() { "Goofy Chat" } else { "Goofy Chat {version}" } }
-            button { class: "link", disabled: checking(), onclick: check,
-                if checking() { "Recherche…" } else { "Rechercher une mise à jour" }
-            }
-        }
     }
 }
 
@@ -143,15 +219,7 @@ pub fn Settings() -> Element {
                     DesktopSettings {}
                 }
 
-                h3 { "À propos" }
-                div { class: "version-row",
-                    span { class: "hint", "Goofy Chat v{crate::changelog::APP_VERSION}" }
-                    button {
-                        class: "link",
-                        onclick: move |_| ctx.open_overlay(crate::Overlay::Changelog),
-                        "Voir les nouveautés"
-                    }
-                }
+                VersionSettings {}
 
                 h3 { "Compte" }
                 button { class: "link", onclick: logout, "Se déconnecter" }

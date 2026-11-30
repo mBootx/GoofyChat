@@ -202,6 +202,7 @@ pub async fn link_photos(
     .execute(&state.db)
     .await?;
     state.months.lock().unwrap().remove(&user.id);
+    state.on_this_day.lock().unwrap().retain(|(owner, _), _| *owner != user.id);
     state.files.lock().unwrap().insert(user.id, session);
     Ok(Json(links_of(&state, user.id).await?))
 }
@@ -215,4 +216,5 @@ pub async fn unlink_photos(State(state): State<AppState>, Auth(user): Auth) -> R
 pub fn forget_photos(state: &AppState, user: i64) {
     state.files.lock().unwrap().remove(&user);
     state.months.lock().unwrap().remove(&user);
+    state.on_this_day.lock().unwrap().retain(|(owner, _), _| *owner != user);
 }

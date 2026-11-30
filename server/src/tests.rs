@@ -288,7 +288,9 @@ async fn leaving_and_deleting_an_account() {
     assert_eq!(list.as_array().unwrap().len(), 1, "the one-to-one conversation is gone");
     assert_eq!(list[0]["id"], group);
     let messages = history(&app, &bob, &group).await;
-    assert_eq!(messages.as_array().unwrap().len(), 1);
+    // Eve's "left" line stays, Alice's message is gone with her.
+    assert_eq!(messages.as_array().unwrap().len(), 2);
+    assert_eq!(messages[0]["system"]["kind"], "left");
     assert!(messages.as_array().unwrap().iter().all(|m| m["sender"]["id"] != alice_id));
     assert_eq!(file_status(&app, &mine["id"]).await, StatusCode::NOT_FOUND);
     assert_eq!(file_status(&app, &theirs["id"]).await, StatusCode::NOT_FOUND);
@@ -535,6 +537,14 @@ async fn old_databases_are_migrated() {
         .unwrap();
     // 0.5.0 columns and tables.
     sqlx::query("SELECT sticker, layers, note_quote FROM messages").fetch_all(&db).await.unwrap();
+    // 0.7.0 columns: system lines and pinned messages.
+    sqlx::query("SELECT system FROM messages").fetch_all(&db).await.unwrap();
+    let pins: Vec<(Option<i64>, Option<i64>, Option<i64>)> =
+        sqlx::query_as("SELECT pinned_message_id, pinned_by, pinned_at FROM conversations")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert!(pins.iter().all(|p| p == &(None, None, None)), "old conversations have nothing pinned");
     let story: (String, Option<String>, Option<i64>) =
         sqlx::query_as("SELECT layers, track_id, track_duration FROM stories").fetch_one(&db).await.unwrap();
     assert_eq!(story, (String::new(), None, None), "old stories have no layers and no song");
@@ -636,8 +646,23 @@ async fn fake_services() -> String {
                 return StatusCode::UNAUTHORIZED.into_response();
             }
             let body = match q.get("path").map(String::as_str).unwrap_or("") {
-                "/backups/photos/alice" => json!({"folders": [{"name": "2026"}, {"name": "Corbeille"}], "files": []}),
+                "/backups/photos/alice" => json!({"folders": [
+                    {"name": "2026"}, {"name": "2025"}, {"name": "2024"}, {"name": "Corbeille"},
+                ], "files": []}),
                 "/backups/photos/alice/2026" => json!({"folders": [{"name": "09"}], "files": []}),
+                "/backups/photos/alice/2025" | "/backups/photos/alice/2024" => {
+                    json!({"folders": [{"name": "09"}], "files": []})
+                }
+                // 15 September 2025: a photo and a late video; 16 September: a photo.
+                "/backups/photos/alice/2025/09" => json!({"folders": [], "files": [
+                    {"name": "IMG_2.jpg", "size": 8, "modified": "2025-09-15T10:00:00Z"},
+                    {"name": "VID_3.mp4", "size": 9, "modified": "2025-09-15T23:30:00Z"},
+                    {"name": "IMG_4.jpg", "size": 8, "modified": "2025-09-16T10:00:00Z"},
+                    {"name": "notes.txt", "size": 3, "modified": "2025-09-15T10:00:00Z"},
+                ]}),
+                "/backups/photos/alice/2024/09" => json!({"folders": [], "files": [
+                    {"name": "IMG_5.jpg", "size": 8, "modified": "2024-09-14T10:00:00Z"},
+                ]}),
                 "/backups/photos/alice/2026/09" => json!({"folders": [], "files": [
                     {"name": "IMG_1.jpg", "size": 8, "type": "image/jpeg", "modified": "2026-09-15T10:00:00Z"},
                     {"name": "notes.txt", "size": 3, "type": "text/plain"},
@@ -646,11 +671,12 @@ async fn fake_services() -> String {
             };
             axum::Json(body).into_response()
         }))
-        .route("/api/resources/preview", get(move |h: HeaderMap| async move {
+        .route("/api/resources/preview", get(move |Query(q): Q, h: HeaderMap| async move {
             if !fb_auth(&h) {
                 return StatusCode::UNAUTHORIZED.into_response();
             }
-            ([("content-type", "image/jpeg")], b"THUMB".to_vec()).into_response()
+            let body = if q.get("size").map(String::as_str) == Some("large") { &b"LARGE"[..] } else { &b"THUMB"[..] };
+            ([("content-type", "image/jpeg")], body.to_vec()).into_response()
         }))
         .route("/api/resources/download", get(move |Query(q): Q, h: HeaderMap| async move {
             if !fb_auth(&h) {
@@ -759,6 +785,8 @@ async fn photos_link_list_thumb_and_import() {
     let key = photos[0]["key"].as_str().unwrap();
     let thumb = format!("/api/photos/thumb?path={}&k={key}", path.replace('/', "%2F"));
     assert_eq!(get_raw(&app, &thumb).await, (StatusCode::OK, b"THUMB".to_vec()));
+    assert_eq!(get_raw(&app, &format!("{thumb}&size=large")).await, (StatusCode::OK, b"LARGE".to_vec()));
+    assert_eq!(get_raw(&app, &format!("{thumb}&size=huge")).await, (StatusCode::OK, b"THUMB".to_vec()));
     let other = format!("/api/photos/thumb?path=%2Fbackups%2Fphotos%2Fbob%2Fa.jpg&k={key}");
     assert_eq!(get_raw(&app, &other).await.0, StatusCode::FORBIDDEN);
 
@@ -777,6 +805,57 @@ async fn photos_link_list_thumb_and_import() {
     let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM photo_links").fetch_one(&state.db).await.unwrap();
     assert_eq!(count, 0, "links go with the account");
     let _ = bob;
+}
+
+#[tokio::test]
+async fn photos_on_this_day() {
+    let state = app_state("", &fake_services().await).await;
+    let app = api::router(state.clone());
+    let (alice, _) = account(&app, "alice").await;
+    let day = |date: &str, tz: i32| format!("/api/photos/on-this-day?date={date}&tz={tz}");
+
+    assert_eq!(call(&app, "GET", &day("2026-09-15", 0), &alice, Value::Null).await.0, StatusCode::FORBIDDEN, "not linked");
+    let right = json!({"username": "alice", "password": "pw"});
+    assert_eq!(call(&app, "POST", "/api/links/photos", &alice, right).await.0, StatusCode::OK);
+
+    // 15 September 2025 is one year ago: the photo and the 23:30 UTC video, newest first.
+    let (status, found) = call(&app, "GET", &day("2026-09-15", 0), &alice, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(found["date"], "2026-09-15");
+    let years = found["years"].as_array().unwrap();
+    assert_eq!(years.len(), 1, "2024 has nothing on that day, 2026 is not a past year");
+    assert_eq!((&years[0]["year"], &years[0]["years_ago"]), (&json!(2025), &json!(1)));
+    let names: Vec<&str> = years[0]["photos"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["VID_3.mp4", "IMG_2.jpg"]);
+    assert_eq!(years[0]["photos"][0]["is_video"], true);
+    let key = years[0]["photos"][1]["key"].as_str().unwrap();
+    let path = years[0]["photos"][1]["path"].as_str().unwrap().replace('/', "%2F");
+    assert_eq!(get_raw(&app, &format!("/api/photos/thumb?path={path}&k={key}")).await.0, StatusCode::OK);
+
+    // Two hours east of UTC the late video is on the 16th, and the 16th's photo joins it.
+    let (_, east) = call(&app, "GET", &day("2026-09-15", 120), &alice, Value::Null).await;
+    let names: Vec<&str> = east["years"][0]["photos"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["IMG_2.jpg"]);
+    let (_, next) = call(&app, "GET", &day("2026-09-16", 120), &alice, Value::Null).await;
+    let names: Vec<&str> = next["years"][0]["photos"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["IMG_4.jpg", "VID_3.mp4"]);
+    // 2024's photo is the 14th.
+    let (_, old) = call(&app, "GET", &day("2025-09-14", 0), &alice, Value::Null).await;
+    assert_eq!((&old["years"][0]["year"], &old["years"].as_array().unwrap().len()), (&json!(2024), &1));
+    let (_, none) = call(&app, "GET", &day("2026-03-01", 0), &alice, Value::Null).await;
+    assert_eq!(none["years"], json!([]));
+
+    // Defaults to today; bad input is refused; answers are cached per user, date and zone.
+    let (status, today) = call(&app, "GET", "/api/photos/on-this-day", &alice, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(today["date"].as_str().unwrap().len(), 10);
+    for bad in ["date=2026-02-30", "date=nope", "date=2026-09-15&tz=2000", "date=%C3%A9%C3%A9%C3%A9%C3%A9"] {
+        let uri = format!("/api/photos/on-this-day?{bad}");
+        assert_eq!(call(&app, "GET", &uri, &alice, Value::Null).await.0, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    assert_eq!(state.on_this_day.lock().unwrap().len(), 6);
+    crate::links::forget_photos(&state, 1);
+    assert!(state.on_this_day.lock().unwrap().is_empty(), "unlinking forgets the cache");
 }
 
 #[tokio::test]
@@ -1379,7 +1458,8 @@ async fn notes_replies_and_expiry() {
     let chat = direct(&app, &bob, alice_id).await.1["id"].clone();
     let (status, sent) = say(&app, &bob, &chat, json!({"body": "Trop bien", "note_user_id": alice_id})).await;
     assert_eq!(status, StatusCode::OK, "{sent}");
-    let quote = json!({"user_id": alice_id, "text": "Fini", "track": null, "sticker": false, "video": false});
+    let quote =
+        json!({"user_id": alice_id, "text": "Fini", "track": null, "sticker": false, "video": false, "reaction": false});
     assert_eq!(sent["note"], quote);
     assert_eq!(history(&app, &alice, &chat).await[0]["note"], quote);
     let url = format!("/api/messages/{}", sent["id"]);
@@ -1394,6 +1474,32 @@ async fn notes_replies_and_expiry() {
     let with_sticker = json!({"body": "", "sticker_id": sticker["id"], "note_user_id": bob_id});
     let (status, sticker_reply) = say(&app, &alice, &chat, with_sticker).await;
     assert_eq!((status, &sticker_reply["note"]["text"]), (StatusCode::OK, &json!("Moi")));
+
+    // A reaction to a note: one emoji of the set, alone, in the direct conversation.
+    let heart = json!({"body": "❤️", "note_user_id": alice_id, "note_reaction": true});
+    let (status, reaction) = say(&app, &bob, &chat, heart.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{reaction}");
+    assert_eq!((&reaction["body"], &reaction["note"]["reaction"]), (&json!("❤️"), &json!(true)));
+    assert_eq!(reaction["note"]["text"], "Fini");
+    assert_eq!(history(&app, &alice, &chat).await.as_array().unwrap().last().unwrap()["note"]["reaction"], true);
+    assert_eq!(sent["note"]["reaction"], false, "a plain reply stays a reply");
+    let url = format!("/api/messages/{}", reaction["id"]);
+    assert_eq!(call(&app, "PUT", &url, &bob, json!({"body": "texte"})).await.0, StatusCode::BAD_REQUEST);
+    for bad in [
+        json!({"body": "Super", "note_user_id": alice_id, "note_reaction": true}),
+        json!({"body": "", "note_user_id": alice_id, "note_reaction": true}),
+        json!({"body": "❤️", "note_reaction": true}),
+        json!({"body": "❤️", "note_user_id": alice_id, "note_reaction": true, "reply_to": sent["id"]}),
+        json!({"body": "❤️", "note_user_id": alice_id, "note_reaction": true, "track_id": "s1"}),
+        json!({"body": "❤️", "note_user_id": alice_id, "note_reaction": true, "media_id": clip["id"]}),
+        json!({"body": "", "note_user_id": alice_id, "note_reaction": true, "sticker_id": sticker["id"]}),
+        json!({"body": "❤️", "note_user_id": alice_id, "note_reaction": true, "temp_file_id": "x"}),
+        json!({"body": "❤️", "note_user_id": alice_id, "note_reaction": true, "layers": [text_layer("x")]}),
+    ] {
+        assert_eq!(say(&app, &bob, &group, bad.clone()).await.0, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(say(&app, &bob, &chat, bad.clone()).await.0, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    assert_eq!(say(&app, &bob, &group, heart).await.0, StatusCode::BAD_REQUEST, "not in a group");
 
     // Deleting tells friends; a gone note cannot be answered.
     drain(&mut bob_events);
@@ -1780,4 +1886,150 @@ async fn profile_card_font_bundled_uploaded_and_cleanup() {
     let right = json!({"password": "motdepasse"});
     assert_eq!(call(&app, "POST", "/api/account/delete", &alice, right).await.0, StatusCode::NO_CONTENT);
     assert!(!media_exists(&state, &second_id).await);
+}
+
+/// The conversation as listed for `token`.
+async fn listed(app: &Router, token: &str, conversation: &Value) -> Value {
+    let (_, list) = call(app, "GET", "/api/conversations", token, Value::Null).await;
+    list.as_array().unwrap().iter().find(|c| c["id"] == *conversation).cloned().unwrap_or(Value::Null)
+}
+
+#[tokio::test]
+async fn adding_members_writes_system_lines() {
+    let state = app_state("", "").await;
+    let app = api::router(state.clone());
+    let (alice, alice_id) = account(&app, "alice").await;
+    let (bob, bob_id) = account(&app, "bob").await;
+    let (eve, eve_id) = account(&app, "eve").await;
+    let (dan, dan_id) = account(&app, "dan").await;
+    befriend(&app, &alice, alice_id, &bob, "bob").await;
+    befriend(&app, &alice, alice_id, &eve, "eve").await;
+    let group = json!({"member_ids": [bob_id], "name": "Club"});
+    let (_, created) = call(&app, "POST", "/api/conversations", &alice, group).await;
+    let chat = created["id"].clone();
+    let url = format!("/api/conversations/{chat}/members");
+    say(&app, &alice, &chat, json!({"body": "avant"})).await;
+
+    // Refusals: strangers, non-friends, nothing new, one-to-one conversations.
+    assert_eq!(call(&app, "POST", &url, &dan, json!({"user_ids": [eve_id]})).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&app, "POST", &url, &alice, json!({"user_ids": [dan_id]})).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(&app, "POST", &url, &bob, json!({"user_ids": [eve_id]})).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(&app, "POST", &url, &alice, json!({"user_ids": []})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(call(&app, "POST", &url, &alice, json!({"user_ids": [bob_id, alice_id]})).await.0, StatusCode::BAD_REQUEST);
+    let direct_chat = direct(&app, &alice, bob_id).await.1["id"].clone();
+    let direct_url = format!("/api/conversations/{direct_chat}/members");
+    assert_eq!(call(&app, "POST", &direct_url, &alice, json!({"user_ids": [eve_id]})).await.0, StatusCode::BAD_REQUEST);
+
+    // A blocked friend cannot be added.
+    befriend(&app, &alice, alice_id, &dan, "dan").await;
+    call(&app, "PUT", &format!("/api/blocks/{dan_id}"), &alice, Value::Null).await;
+    assert_eq!(call(&app, "POST", &url, &alice, json!({"user_ids": [dan_id]})).await.0, StatusCode::FORBIDDEN);
+
+    // Adding works; duplicates and members are skipped; everyone hears about it.
+    let mut eve_events = listen(&state, eve_id);
+    let mut bob_events = listen(&state, bob_id);
+    let (status, line) = call(&app, "POST", &url, &alice, json!({"user_ids": [eve_id, eve_id, bob_id]})).await;
+    assert_eq!(status, StatusCode::OK, "{line}");
+    assert_eq!(line["system"]["kind"], "added");
+    assert_eq!(line["system"]["users"].as_array().unwrap().len(), 1);
+    assert_eq!(line["system"]["users"][0]["id"], eve_id);
+    assert_eq!(line["sender"]["id"], alice_id);
+    assert_eq!(line["body"], "");
+    for events in [drain(&mut eve_events), drain(&mut bob_events)] {
+        assert!(events.iter().any(|e| matches!(e, proto::ServerEvent::Conversation { .. })));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, proto::ServerEvent::Message { message } if message.system.is_some())));
+    }
+    // No unread backlog for the newcomer; the system line is nobody's unread, and it is
+    // the last message in the list.
+    let seen = listed(&app, &eve, &chat).await;
+    assert_eq!(seen["unread"], 0);
+    assert_eq!(seen["members"].as_array().unwrap().len(), 3);
+    assert_eq!(seen["last_message"]["system"]["kind"], "added");
+    assert_eq!(listed(&app, &bob, &chat).await["unread"], 1, "only the real message counts");
+    assert_eq!(history(&app, &eve, &chat).await.as_array().unwrap().len(), 2, "history stays readable");
+    assert_eq!(say(&app, &eve, &chat, json!({"body": "salut"})).await.0, StatusCode::OK);
+
+    // System lines cannot be answered, edited, reacted to, deleted or pinned.
+    let line_id = line["id"].clone();
+    let reply = json!({"body": "x", "reply_to": line_id});
+    assert_eq!(say(&app, &bob, &chat, reply).await.0, StatusCode::BAD_REQUEST);
+    let own = format!("/api/messages/{line_id}");
+    assert_eq!(call(&app, "PUT", &own, &alice, json!({"body": "x"})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(call(&app, "DELETE", &own, &alice, Value::Null).await.0, StatusCode::BAD_REQUEST);
+    let react = format!("/api/messages/{line_id}/reaction");
+    assert_eq!(call(&app, "PUT", &react, &bob, json!({"emoji": "\u{2764}\u{fe0f}"})).await.0, StatusCode::BAD_REQUEST);
+    let pin = format!("/api/conversations/{chat}/pin");
+    assert_eq!(call(&app, "PUT", &pin, &bob, json!({"message_id": line_id})).await.0, StatusCode::BAD_REQUEST);
+
+    // Leaving leaves a line for those who stay, none when the group disappears.
+    let leave = format!("/api/conversations/{chat}/leave");
+    assert_eq!(call(&app, "POST", &leave, &bob, Value::Null).await.0, StatusCode::NO_CONTENT);
+    let last = history(&app, &alice, &chat).await.as_array().unwrap().last().cloned().unwrap();
+    assert_eq!((last["system"]["kind"].as_str(), &last["sender"]["id"]), (Some("left"), &json!(bob_id)));
+    assert_eq!(listed(&app, &alice, &chat).await["unread"], 1, "eve's message, not the lines");
+    call(&app, "POST", &leave, &eve, Value::Null).await;
+    assert_eq!(call(&app, "POST", &leave, &alice, Value::Null).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(row_count(&state, "SELECT COUNT(*) FROM messages WHERE conversation_id = ?", chat.as_i64().unwrap()).await, 0);
+}
+
+#[tokio::test]
+async fn pinning_messages() {
+    let state = app_state("", "").await;
+    let app = api::router(state.clone());
+    let (alice, alice_id) = account(&app, "alice").await;
+    let (bob, bob_id) = account(&app, "bob").await;
+    let (eve, eve_id) = account(&app, "eve").await;
+    befriend(&app, &alice, alice_id, &bob, "bob").await;
+    befriend(&app, &alice, alice_id, &eve, "eve").await;
+    let chat = direct(&app, &alice, bob_id).await.1["id"].clone();
+    let other = direct(&app, &alice, eve_id).await.1["id"].clone();
+    let (_, first) = say(&app, &alice, &chat, json!({"body": "un"})).await;
+    let (_, second) = say(&app, &bob, &chat, json!({"body": "deux"})).await;
+    let (_, foreign) = say(&app, &alice, &other, json!({"body": "ailleurs"})).await;
+    let pin = format!("/api/conversations/{chat}/pin");
+
+    assert!(listed(&app, &bob, &chat).await["pinned"].is_null());
+    assert_eq!(call(&app, "PUT", &pin, &eve, json!({"message_id": first["id"]})).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&app, "PUT", &pin, &alice, json!({"message_id": foreign["id"]})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(call(&app, "PUT", &pin, &alice, json!({"message_id": 9999})).await.0, StatusCode::BAD_REQUEST);
+
+    // Any member pins; the pin replaces the previous one and leaves a line each time.
+    let mut alice_events = listen(&state, alice_id);
+    assert_eq!(call(&app, "PUT", &pin, &bob, json!({"message_id": first["id"]})).await.0, StatusCode::NO_CONTENT);
+    assert!(drain(&mut alice_events).iter().any(|e| matches!(e, proto::ServerEvent::Conversation { .. })));
+    let seen = listed(&app, &alice, &chat).await;
+    assert_eq!(seen["pinned"]["message"]["id"], first["id"]);
+    assert_eq!(seen["pinned"]["by"]["id"], bob_id);
+    assert_eq!(seen["last_message"]["system"]["kind"], "pinned");
+    assert_eq!(seen["last_message"]["system"]["message_id"], first["id"]);
+    assert_eq!(seen["unread"], 1, "only bob's real message is unread for alice");
+    assert_eq!(call(&app, "PUT", &pin, &alice, json!({"message_id": second["id"]})).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(listed(&app, &bob, &chat).await["pinned"]["message"]["id"], second["id"]);
+    let lines = history(&app, &bob, &chat).await.as_array().unwrap().len();
+    assert_eq!(lines, 4);
+    // Pinning the pinned message again is a no-op.
+    assert_eq!(call(&app, "PUT", &pin, &alice, json!({"message_id": second["id"]})).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(history(&app, &bob, &chat).await.as_array().unwrap().len(), lines);
+
+    // Deleting the pinned message clears the pin without a line.
+    let delete = format!("/api/messages/{}", second["id"]);
+    assert_eq!(call(&app, "DELETE", &delete, &bob, Value::Null).await.0, StatusCode::NO_CONTENT);
+    assert!(listed(&app, &alice, &chat).await["pinned"].is_null());
+    assert_eq!(history(&app, &bob, &chat).await.as_array().unwrap().len(), lines);
+    assert_eq!(call(&app, "PUT", &pin, &alice, json!({"message_id": second["id"]})).await.0, StatusCode::BAD_REQUEST, "deleted");
+
+    // Unpinning writes a line once; a second time does nothing.
+    call(&app, "PUT", &pin, &alice, json!({"message_id": first["id"]})).await;
+    assert_eq!(call(&app, "PUT", &pin, &alice, json!({"message_id": null})).await.0, StatusCode::NO_CONTENT);
+    assert!(listed(&app, &alice, &chat).await["pinned"].is_null());
+    let after = history(&app, &alice, &chat).await;
+    assert_eq!(after.as_array().unwrap().last().unwrap()["system"]["kind"], "unpinned");
+    assert_eq!(call(&app, "PUT", &pin, &alice, json!({"message_id": null})).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(history(&app, &alice, &chat).await.as_array().unwrap().len(), after.as_array().unwrap().len());
+
+    // A locked one-to-one conversation cannot be pinned in.
+    call(&app, "DELETE", &format!("/api/friends/{bob_id}"), &alice, Value::Null).await;
+    assert_eq!(call(&app, "PUT", &pin, &alice, json!({"message_id": first["id"]})).await.0, StatusCode::FORBIDDEN);
 }

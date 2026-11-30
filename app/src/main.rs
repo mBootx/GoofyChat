@@ -89,6 +89,8 @@ pub enum Overlay {
     StickerMaker,
     /// 0.6.0: release changelog modal (`changelog::ChangelogModal`).
     Changelog,
+    /// 0.7.0: "Ce jour-là" photo viewer, starting at this index of the home card's photos.
+    DayPhotos { start: usize },
 }
 
 /// A newer desktop release, found by the desktop shell.
@@ -352,6 +354,28 @@ impl Ctx {
         }
     }
 
+    /// Refreshes the open conversation's latest page in place (members or profiles
+    /// changed, a pin): keeps older pages already loaded and the scroll position.
+    pub async fn reload_latest(mut self, id: i64) {
+        let path = format!("/api/conversations/{id}/messages");
+        match api::get::<Vec<Message>>(&self.token(), &path).await {
+            Ok(list) => {
+                if *self.screen.peek() != Screen::Chat(id) {
+                    return;
+                }
+                let mut current = self.messages.write();
+                for message in list {
+                    match current.iter_mut().find(|m| m.id == message.id) {
+                        Some(old) => *old = message,
+                        None => current.push(message),
+                    }
+                }
+                current.sort_by_key(|m| m.id);
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
     async fn read(self, id: i64) {
         let _ = api::post_empty(&self.token(), &format!("/api/conversations/{id}/read")).await;
         self.refresh().await;
@@ -421,11 +445,13 @@ impl Ctx {
                 let id = message.conversation_id;
                 let open = *self.screen.peek() == Screen::Chat(id);
                 let sender = message.sender.id;
-                if self.desktop && sender != self.my_id() {
+                // System lines (0.7.0) never notify.
+                if self.desktop && sender != self.my_id() && message.system.is_none() {
                     chat::announce(self, &message);
                 }
                 // Optional sound (Apparence › Sons) when the message is not in view.
-                if sender != self.my_id() && !(open && js::is_active()) {
+                // System lines (0.7.0) make no sound.
+                if sender != self.my_id() && message.system.is_none() && !(open && js::is_active()) {
                     js::message_sound();
                 }
                 self.typing.write().retain(|t| t.0 != sender);
@@ -448,9 +474,9 @@ impl Ctx {
             ServerEvent::Conversation { id } => {
                 self.load_blocked().await;
                 self.refresh().await;
-                // Members or their profiles changed.
+                // Members, their profiles or the pin changed.
                 if *self.screen.peek() == Screen::Chat(id) {
-                    self.load(id).await;
+                    self.reload_latest(id).await;
                 }
             }
             ServerEvent::Read { conversation_id, mark } => {
@@ -681,6 +707,7 @@ fn App() -> Element {
                             Overlay::NoteEditor => rsx! { notes::NoteEditor {} },
                             Overlay::Note { user_id } => rsx! { notes::NoteViewer { key: "{user_id}", user_id } },
                             Overlay::StickerMaker => rsx! { stickers::StickerMaker {} },
+                            Overlay::DayPhotos { start } => rsx! { photos::DayViewer { key: "{start}", start } },
                             Overlay::Changelog => rsx! {
                                 changelog::ChangelogModal {
                                     version: app_ver(),

@@ -214,7 +214,13 @@ pub async fn expire(state: &AppState, now: i64) -> Result<()> {
 
 /// What a message answering `author`'s live note quotes. The message must go to the
 /// one-to-one conversation of the two, who must be friends.
-pub async fn quote_for_reply(state: &AppState, me: i64, conversation: i64, author: i64) -> Result<NoteQuote> {
+pub async fn quote_for_reply(
+    state: &AppState,
+    me: i64,
+    conversation: i64,
+    author: i64,
+    reaction: bool,
+) -> Result<NoteQuote> {
     if friends::direct_id(state, me, author).await? != Some(conversation) {
         return Err(bad("Une note se commente dans la conversation avec son auteur."));
     }
@@ -235,5 +241,30 @@ pub async fn quote_for_reply(state: &AppState, me: i64, conversation: i64, autho
         track,
         sticker: note.sticker_media.is_some(),
         video: note.video_media.is_some(),
+        reaction,
     })
+}
+
+/// A reaction to a note is one emoji of `REACTIONS` and nothing else. Checked before any
+/// lookup so a malformed request costs nothing.
+pub fn check_reaction(input: &NewMessage, body: &str) -> Result<()> {
+    if !input.note_reaction {
+        return Ok(());
+    }
+    if input.note_user_id.is_none() {
+        return Err(bad("Une réaction se destine à une note."));
+    }
+    if !proto::REACTIONS.contains(&body) {
+        return Err(bad("Réaction inconnue."));
+    }
+    if input.media_id.is_some()
+        || input.track_id.is_some()
+        || input.sticker_id.is_some()
+        || !input.layers.is_empty()
+        || input.temp_file_id.is_some()
+        || input.reply_to.is_some()
+    {
+        return Err(bad("Une réaction à une note s'envoie seule."));
+    }
+    Ok(())
 }

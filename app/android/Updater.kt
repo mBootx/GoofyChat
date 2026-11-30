@@ -52,13 +52,36 @@ class Updater(private val activity: Activity) {
         }
     }
 
+    /**
+     * Manual check from the app settings, ignoring the 6 h interval. Reports
+     * "update:<version>" (and shows the install dialog), "latest", "downloading" or
+     * "error" on a background thread.
+     */
+    fun checkNow(report: (String) -> Unit) {
+        if (downloading) return report("downloading")
+        lastCheck = SystemClock.elapsedRealtime()
+        thread {
+            runCatching { latest() }
+                .onSuccess { release ->
+                    if (release == null) {
+                        report("latest")
+                    } else {
+                        report("update:${release.version}")
+                        activity.runOnUiThread { offer(release) }
+                    }
+                }
+                .onFailure { report("error") }
+        }
+    }
+
+    /** The newer release with an APK, or null when this app is up to date. Throws when offline. */
     private fun latest(): Release? {
         val request = Request.Builder().url(LATEST)
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "GoofyChat")
             .build()
         client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) return null
+            check(response.isSuccessful) { "GitHub ${response.code}" }
             val json = JSONObject(response.body!!.string())
             val version = json.getString("tag_name").removePrefix("v")
             val installed = activity.packageManager.getPackageInfo(activity.packageName, 0).versionName ?: return null

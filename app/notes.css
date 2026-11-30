@@ -761,6 +761,56 @@ html:not(.android) .notes-input:focus-visible { outline: none; }
 .notes-actions .notes-danger { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
 .notes-card .notes-confirm { max-width: 380px; }
 
+/* 0.7.0: reactions to a note. */
+.notes-reactions {
+  align-self: stretch;
+  display: flex;
+  justify-content: space-between;
+  gap: 2px;
+}
+.notes-react {
+  flex: 1;
+  min-width: 44px;
+  min-height: 44px;
+  font-size: 26px;
+  line-height: 1;
+  border-radius: 14px;
+  transition: transform var(--dur-instant) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
+}
+.notes-react:active:not(:disabled) { transform: scale(calc(var(--press-scale) * .9)); }
+.notes-react:disabled { opacity: .5; }
+.notes-react-pop {
+  position: absolute;
+  left: 50%;
+  top: 45%;
+  z-index: 3;
+  font-size: 96px;
+  line-height: 1;
+  pointer-events: none;
+  filter: drop-shadow(0 6px 16px #0006);
+  transform: translate(-50%, -50%) scale(1);
+  animation: notes-react-pop calc(var(--dur-slow) * 2) var(--ease-spring) both;
+}
+@keyframes notes-react-pop {
+  0% { transform: translate(-50%, -50%) scale(0); opacity: 0; }
+  45% { transform: translate(-50%, -50%) scale(1.2); opacity: 1; }
+  70% { transform: translate(-50%, -50%) scale(1); opacity: 1; }
+  100% { transform: translate(-50%, -60%) scale(1); opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  :root:not([data-motion="full"]) .notes-react-pop { animation: notes-react-still 750ms linear both; }
+}
+:root[data-motion="reduced"] .notes-react-pop { animation: notes-react-still 750ms linear both; }
+@keyframes notes-react-still {
+  0%, 80% { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+  100% { opacity: 0; transform: translate(-50%, -50%) scale(1); }
+}
+/* In the chat: a reaction shows its emoji large, without the text bubble look. */
+.note-quote.reaction ~ .text { font-size: 44px; line-height: 1.15; padding-top: 2px; }
+@media (hover: hover) and (pointer: fine) {
+  .notes-react:hover:not(:disabled) { background: var(--bg); transform: scale(1.12); }
+}
+
 .notes-reply {
   align-self: stretch;
   display: flex;

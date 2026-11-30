@@ -139,6 +139,7 @@ pub fn HomeTab() -> Element {
             div { class: "home-scroll",
                 FriendsRow {}
                 div { class: "home-body",
+                    crate::photos::OnThisDayCard {}
                     PostsPlaceholder {}
                 }
             }
@@ -160,6 +161,7 @@ pub fn DesktopHome() -> Element {
                 section { class: "home-stories-card",
                     FriendsRow {}
                 }
+                crate::photos::OnThisDayCard {}
                 PostsPlaceholder {}
                 section { class: "home-welcome",
                     div { class: "home-welcome-head",

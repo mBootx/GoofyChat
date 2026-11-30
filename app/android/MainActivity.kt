@@ -17,6 +17,7 @@ import android.provider.Settings
 import androidx.activity.OnBackPressedCallback
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import org.json.JSONObject
 
 class MainActivity : TauriActivity() {
     companion object {
@@ -45,7 +46,11 @@ class MainActivity : TauriActivity() {
         }
     }
 
+    /** The page, for answers to asynchronous bridge calls. */
+    private var web: WebView? = null
+
     override fun onWebViewCreate(webView: WebView) {
+        web = webView
         webView.settings.mediaPlaybackRequiresUserGesture = false
         webView.addJavascriptInterface(Bridge(), "GoofyNative")
         // Back on the first screen must not destroy the process and its service.
@@ -126,6 +131,20 @@ class MainActivity : TauriActivity() {
                     @Suppress("DEPRECATION")
                     vibrator.vibrate(duration)
                 }
+            }
+        }
+
+        /** Installed version name, e.g. "0.6.2". */
+        @JavascriptInterface
+        fun appVersion(): String =
+            runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: ""
+
+        /** Manual update check from the settings; answers `window.__goofyUpdateResult(status)`. */
+        @JavascriptInterface
+        fun checkUpdate() {
+            updater.checkNow { status ->
+                val script = "window.__goofyUpdateResult && window.__goofyUpdateResult(${JSONObject.quote(status)})"
+                runOnUiThread { web?.evaluateJavascript(script, null) }
             }
         }
 

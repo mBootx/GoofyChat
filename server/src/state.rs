@@ -137,6 +137,11 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         // Profile card font
         ("users", "profile_font", "TEXT NOT NULL DEFAULT ''"),
         ("users", "profile_font_media", "TEXT"),
+        // 0.7.0: system lines and pinned messages
+        ("messages", "system", "TEXT"),
+        ("conversations", "pinned_message_id", "INTEGER"),
+        ("conversations", "pinned_by", "INTEGER"),
+        ("conversations", "pinned_at", "INTEGER"),
     ];
     for (table, column, kind) in COLUMNS {
         let found = sqlx::query("SELECT 1 FROM pragma_table_info(?) WHERE name = ?")
@@ -229,6 +234,8 @@ pub struct AppState {
     pub activity: Arc<Mutex<HashMap<i64, proto::Activity>>>,
     /// Photo month folders by user, briefly cached between pages.
     pub months: Arc<Mutex<HashMap<i64, (Instant, Arc<Vec<crate::photos::Month>>)>>>,
+    /// 0.7.0: "Ce jour-là" answers by user and `date/tz`, kept for an hour.
+    pub on_this_day: Arc<Mutex<HashMap<(i64, String), (Instant, proto::OnThisDay)>>>,
     /// Account used by the next `getNowPlaying` poll.
     pub poller: Arc<Mutex<usize>>,
     /// Online state of users (see `presence.rs`).
@@ -280,6 +287,7 @@ impl AppState {
             files: Default::default(),
             activity: Default::default(),
             months: Default::default(),
+            on_this_day: Default::default(),
             poller: Default::default(),
             presence: Default::default(),
             offline_grace: Duration::from_secs(15),
