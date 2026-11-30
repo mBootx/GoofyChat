@@ -87,6 +87,9 @@ pub async fn add(
     Auth(me): Auth,
     Json(input): Json<NewSticker>,
 ) -> Result<Json<Sticker>> {
+    if state.e2ee_cutover() {
+        return Err(crate::legacy::retired());
+    }
     let found: Option<(String, i64)> = sqlx::query_as("SELECT mime, size FROM media WHERE id = ?")
         .bind(&input.media_id)
         .fetch_optional(&state.db)

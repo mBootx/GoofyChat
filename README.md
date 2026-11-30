@@ -23,17 +23,23 @@ leave groups, delete their messages and delete their account. Each device can
 change the theme, accent colour, bubble style and colours, message font, chat
 wallpaper, text size, reduced motion and ringtone. The interface is in French.
 
-There is no end-to-end encryption: HTTPS protects traffic in transit, but the
-server administrator can read messages and files.
+Since 0.7.0, Goofy Chat is **end-to-end encrypted** (`docs/plan-e2ee.md`): messages,
+reactions, edits, pins and media use Olm/Megolm with sealed sender; stories, notes,
+private profile fields and guestbooks use per-user audience keys; stickers are encrypted
+in account data; and WebRTC call SDP/ICE signalling travels over Olm. Display names and
+avatars remain public so friend requests work, and the server operator still sees account
+names, the friend graph, group membership, online presence, typing indicators, connection
+metadata, and goofysound music activity.
 
 ## Layout
 
 | Folder | Content |
 |---|---|
-| `server/` | Rust API and WebSocket server (axum, SQLite), plus the `story-worker` binary |
+| `crypto/` | End-to-end encryption library (`vodozemac` Olm/Megolm, media AEAD, audience keys, Argon2id key backup, QR & 6-word device linking, safety codes) |
+| `server/` | Rust API and WebSocket server (axum, SQLite) |
 | `proto/` | Types shared by the server and the app |
-| `app/` | The app: Dioxus UI, `js/bridge.js` for media and calls, Tauri 2 shell (`src-tauri/`, with `desktop.rs` for the Windows/Linux tray, notifications and updates), Kotlin code for Android (`android/`) |
-| `deploy/` | Docker Compose stack: chat server, stories worker (ffmpeg) and coturn (call relay) |
+| `app/` | The app: Dioxus UI, `js/` thin browser glue, Tauri 2 shell (`src-tauri/`, with `desktop.rs` for the Windows/Linux tray, notifications and updates), Kotlin code for Android (`android/`) |
+| `deploy/` | Docker Compose stack: chat server and coturn (call relay) |
 | `build/` | Scripts that build the signed APK (Docker, Linux) and the desktop packages |
 
 ## Server
@@ -46,9 +52,7 @@ TURN_SECRET=<long random string>
 PUBLIC_IP=<public IPv4 address>
 LAN_IP=<LAN address of the server>
 INVITE_CODE=<optional: required to sign up; leave empty for open sign-up>
-WORKER_TOKEN=<long random string; empty disables video stories and archive compression>
-# Optional: local-time hours window for compressing expired story archives (default 2-6; empty = any time).
-ARCHIVE_HOURS=2-6
+MIN_APP_VERSION=0.7.0
 ```
 
 Then run `docker compose up -d --build` in `deploy/`. The server tests run
@@ -57,14 +61,11 @@ during the image build.
 - A reverse proxy must terminate HTTPS, forward to `LAN_IP:8880` with WebSocket
   support, and set `X-Real-IP`.
 - For calls, forward port `7880` (TCP and UDP) and UDP `10000-10100` on the router.
-- The `stories` worker container runs `ffmpeg` at low priority (`nice -n 19`,
-  1 CPU core, `cpu_shares: 128`, 512 MB RAM, `-threads 1`), one job at a time.
-  It prepares new video stories right away (remuxing without re-encoding when
-  the upload already fits the live format) and compresses expired story archives
-  only during `ARCHIVE_HOURS`. It talks to the server over the private Docker
-  network on port `8081` (never published).
+- `MIN_APP_VERSION` refuses older apps with `426 Upgrade Required` and makes legacy
+  pre-0.7.0 plaintext tables read-only while apps migrate old data; any unmigrated
+  plaintext left after 30 days is wiped automatically.
 - Per-user media storage quota defaults to 5 GB (`USER_QUOTA_MB=5120`), shared
-  across messages, profile media and archived stories. Temporary large files up to 1 GB
+  across encrypted blobs and legacy media. Temporary large files up to 1 GB
   expire after 24 hours and have their own server cap (`TEMP_QUOTA_MB=20480`).
 - All data is in the `goofychat_data` Docker volume. It includes `secret.key`, which
   signs music, photo and story links and encrypts the stored FileBrowser passwords.
@@ -170,19 +171,22 @@ the tools once with `cargo install trunk --locked` and
 
 ## Desktop (Linux)
 
-Run `sh build/build-linux.sh` on the Linux build machine. The result is
-`dist/GoofyChat.AppImage` (x86_64, about 160 MB because it carries WebKitGTK and
-the GStreamer plugins for sound, video and calls). It runs on distributions
-with glibc 2.36 or newer (Debian 12, Ubuntu 23.04, Fedora 37 and later), not on
-Ubuntu 22.04.
+Since 0.7.0 Linux ships as a Flatpak. Run `sh build/build-flatpak.sh` on the
+Linux build machine. The result is `dist/GoofyChat.flatpak` (x86_64, about 4 MB:
+WebKitGTK, GStreamer and the rest come from the GNOME runtime on Flathub).
 
-- Make it executable (`chmod +x GoofyChat.AppImage`) and start it. Keep it in a
-  folder you can write to, such as `~/Applications`: updates replace the file.
+- Install it with `flatpak install --user GoofyChat.flatpak`; Flatpak downloads
+  the GNOME runtime from Flathub the first time.
 - Same shell as on Windows: tray icon, notifications through the desktop's
-  notification server, start with the session.
-- Updates: the AppImage checks the latest GitHub release, downloads the asset
-  named exactly `GoofyChat.AppImage` over itself and restarts.
-- Calls depend on WebRTC support in the bundled WebKitGTK; try them first.
+  notification server, start with the session (through the desktop's Background
+  portal, which may ask once).
+- Updates: the Flatpak does not update itself; install the newer
+  `GoofyChat.flatpak` from the latest release over it.
+- Calls depend on WebRTC support in the runtime's WebKitGTK; try them first.
+
+The old AppImage (`sh build/build-linux.sh`, last released in 0.6.2) is no
+longer published. AppImage users install the Flatpak once; it keeps its own
+data, so they sign in again and link the device (QR code or recovery phrase).
 
 ## Releasing an update
 
@@ -190,24 +194,24 @@ The app looks at the latest release of `mBootx/GoofyChat` when opened (at most
 every six hours) and offers to install it when its version is higher. The
 repository must stay public.
 
-1. Raise `version` in `app/src-tauri/tauri.conf.json`, for example to `0.3.0`.
+1. Raise `version` in `app/src-tauri/tauri.conf.json` and `APP_VERSION` in `app/src/changelog.rs`, for example to `0.7.0`.
 2. Build the APK and the desktop apps (`build/build-apk.sh`,
-   `build/build-windows.sh` and `build/build-linux.sh`, all on the Linux build
+   `build/build-windows.sh` and `build/build-flatpak.sh`, all on the Linux build
    machine).
-3. On GitHub, publish a release tagged `v0.3.0` and attach
+3. On GitHub, publish a release tagged like `v0.7.0` and attach
    `GoofyChat.apk` (rename `dist/GoofyChat.apk` if needed: the phone takes the
    first asset ending in `.apk`), `GoofyChat-setup.exe` and
-   `GoofyChat.AppImage`. Drafts and pre-releases are ignored.
+   `GoofyChat.flatpak`. Drafts and pre-releases are ignored.
 
 Always sign with the same key, or Android refuses the update. Anyone who can
 publish a release can offer an update, so protect the GitHub account.
 
 ## Known limits
 
-- Calls are one-to-one only.
 - Blocking stops private messages, calls and new invitations. Messages from a
   blocked person stay visible in groups you share.
-- Members cannot be added to an existing group.
-- A notification already shown stays after its message is deleted.
+- 24-hour temporary large files (up to 1 GB) are not end-to-end encrypted.
+- Android background notifications show `"Nouveau message"` under the conversation
+  name until the app is opened.
 - Android may still delay notifications on a sleeping phone, and some
   manufacturers block the restart after a reboot.

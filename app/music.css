@@ -86,6 +86,16 @@
 .search-field input { flex: 1; min-width: 0; padding: 12px 0; }
 .search-field input::-webkit-search-cancel-button { display: none; }
 .music-results { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; margin: 0 -6px; padding: 0 6px; }
+/* Downtify: songs that are not in the library yet. */
+.downtify { display: flex; flex-direction: column; gap: 2px; margin-top: 6px; border-top: 1px solid var(--line); padding-top: 6px; }
+.downtify-search { display: flex; align-items: center; gap: 12px; padding: 10px; border-radius: 12px; text-align: left; width: 100%; }
+.downtify-search:not(:disabled):active, .downtify-search:not(:disabled):hover { background: var(--line); }
+.downtify-search > svg { width: 22px; height: 22px; flex: none; color: var(--accent); }
+.downtify-search > span:not(.spinner) { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.downtify-search small { color: var(--muted); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.downtify-cover { display: grid; place-items: center; color: var(--muted); }
+.downtify-cover svg { width: 20px; height: 20px; }
+.downtify-row .send-track { max-width: 46%; white-space: normal; line-height: 1.2; }
 .random-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 8px 2px; color: var(--muted); font-size: 13px; font-weight: 600; }
 .shuffle-btn { padding: 6px 12px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); font-size: 13px; font-weight: 600; transition: transform var(--dur-instant) var(--ease-out), opacity var(--dur-fast) var(--ease-out); }
 .shuffle-btn:active { transform: scale(.95); }

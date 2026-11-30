@@ -109,6 +109,9 @@ pub fn Avatar(
     frame_color: String,
     #[props(default)]
     shape: String,
+    /// The user's own frame, when `frame` is "custom".
+    #[props(default)]
+    custom_frame: Option<proto::CustomFrame>,
 ) -> Element {
     let initials: String = name
         .split_whitespace()
@@ -131,6 +134,12 @@ pub fn Avatar(
     if !frame_color.is_empty() {
         style.push_str(&format!("; --frame-color: {frame_color}"));
     }
+    let (mut cf_style, mut cf_anim) = (String::new(), String::new());
+    if let Some(f) = custom_frame.as_ref().filter(|_| frame == "custom") {
+        style.push_str(&custom_frame_vars(f));
+        cf_style = f.style.clone();
+        cf_anim = f.animation.clone();
+    }
     if let Some(px) = size {
         style.push_str(&format!("; width: {px}px; height: {px}px; font-size: {}px", px * 38 / 100));
     }
@@ -140,7 +149,7 @@ pub fn Avatar(
     let swaps = !animate && photo.is_some() && still.is_some() && still != photo;
     let shown = if animate || (swaps && hover()) { photo } else { still.or(photo) };
     rsx! {
-        div { class, style,
+        div { class, style, "data-cf-style": cf_style, "data-cf-anim": cf_anim,
             onmouseenter: move |_| {
                 if swaps {
                     hover.set(true);
@@ -165,6 +174,20 @@ pub fn Avatar(
     }
 }
 
+/// CSS variables of a designed frame (read by `.frame-custom` in profile.css).
+pub fn custom_frame_vars(f: &proto::CustomFrame) -> String {
+    let color = |i: usize| f.colors.get(i).or_else(|| f.colors.first()).cloned().unwrap_or_else(|| "#7c3aed".into());
+    format!(
+        "; --cf-c1: {}; --cf-c2: {}; --cf-c3: {}; --cf-w: {}px; --cf-speed: {}s; --cf-glow: {}px",
+        color(0),
+        color(1),
+        color(2),
+        f.width.clamp(2, 8),
+        f.speed.clamp(0.5, 10.0),
+        f.glow.min(24)
+    )
+}
+
 /// Avatar of a person: their still in lists, the animated photo when `animate`.
 #[component]
 pub fn UserAvatar(
@@ -175,6 +198,8 @@ pub fn UserAvatar(
     #[props(default)] animate: bool,
     #[props(default)] size: Option<u32>,
 ) -> Element {
+    // A friend's frame and shape live in their sealed profile.
+    let user = crate::e2ee::dress(&user);
     rsx! {
         Avatar {
             name: user.display_name.clone(),
@@ -183,6 +208,7 @@ pub fn UserAvatar(
             frame: user.avatar_frame.clone(),
             frame_color: user.avatar_frame_color.clone(),
             shape: user.avatar_shape.clone(),
+            custom_frame: user.avatar_frame_custom.clone(),
             small, live, online, animate, size,
         }
     }
@@ -246,6 +272,8 @@ pub fn name_class(font: &str) -> String {
 /// animated effect, and mood emoji.
 #[component]
 pub fn Name(user: User) -> Element {
+    // A friend's font, colours and effect live in their sealed profile.
+    let user = crate::e2ee::dress(&user);
     // "Identique au profil": the profile card font replaces the name's own choices.
     let (font, font_media) = if user.name_font == proto::NAME_FONT_PROFILE {
         (&user.profile_font, &user.profile_font_media)

@@ -149,6 +149,13 @@ class MainActivity : TauriActivity() {
         }
 
         @JavascriptInterface
+        fun setConversations(json: String) {
+            getSharedPreferences(ChatService.PREFS, MODE_PRIVATE).edit()
+                .putString("conversations", json)
+                .apply()
+        }
+
+        @JavascriptInterface
         fun stop() {
             getSharedPreferences(ChatService.PREFS, MODE_PRIVATE).edit().clear().apply()
             stopService(Intent(this@MainActivity, ChatService::class.java))

@@ -184,6 +184,7 @@ async fn friend_of(state: &AppState, me: i64, user: User, since: i64) -> Result<
     Ok(Friend {
         online: presence::is_online(state, user.id),
         direct_id: direct_id(state, me, user.id).await?,
+        sealed_profile: crate::sealed::profile_of(state, user.id).await?,
         user,
         since,
     })
@@ -389,6 +390,7 @@ pub async fn remove(
         .await?
         .rows_affected();
     if removed > 0 {
+        crate::sealed::ask_rotation(&state, &[me.id, other]).await?;
         end_calls(&state, me.id, other);
         reload(&state, &[me.id, other]);
         announce_direct(&state, me.id, other).await?;

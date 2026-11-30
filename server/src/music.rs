@@ -255,17 +255,26 @@ pub async fn search(
     if !state.allow(user.id.to_string(), "music-search", 60, Duration::from_secs(60)) {
         return Err(Error(StatusCode::TOO_MANY_REQUESTS, "Doucement ! Patientez un instant.".into()));
     }
+    Ok(Json(search_songs(&state, &creds, q).await?))
+}
+
+/// Songs of the library matching `q` (at most 30).
+pub async fn search_songs(state: &AppState, creds: &Creds, q: &str) -> Result<Vec<Track>> {
     let params = [("query", q), ("songCount", "30"), ("artistCount", "0"), ("albumCount", "0")];
-    let response = call(&state, &creds, "search3", &params).await.map_err(|e| match e {
+    let response = call(state, creds, "search3", &params).await.map_err(|e| match e {
         SubError::Auth => not_linked(),
         e => e.into(),
     })?;
-    let songs = match &response["searchResult3"]["song"] {
-        Value::Array(list) => list.iter().filter_map(|s| track_of(&state, s)).take(30).collect(),
-        song @ Value::Object(_) => track_of(&state, song).into_iter().collect(),
+    Ok(match &response["searchResult3"]["song"] {
+        Value::Array(list) => list.iter().filter_map(|s| track_of(state, s)).take(30).collect(),
+        song @ Value::Object(_) => track_of(state, song).into_iter().collect(),
         _ => vec![],
-    };
-    Ok(Json(songs))
+    })
+}
+
+/// Asks Navidrome to look for new files (only admins may; failures are ignored).
+pub async fn start_scan(state: &AppState, creds: &Creds) {
+    let _ = call(state, creds, "startScan", &[]).await;
 }
 
 #[derive(Deserialize)]

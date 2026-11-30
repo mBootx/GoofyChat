@@ -298,13 +298,80 @@ export async function storyPick(inputId) {
 // The prepared file is a video.
 export function storyPendingVideo() { return !!(pending && pending.video); }
 
-// Uploads the prepared file. onProgress receives the fraction sent (0..1) as a string.
-// Resolves to the media id.
+// Size, length and first frame of the prepared video (the server cannot see it to make
+// them: the story is encrypted).
+function videoFacts(blob) {
+  return new Promise((resolve) => {
+    const v = document.createElement("video");
+    const url = URL.createObjectURL(blob);
+    let done = false;
+    const finish = (facts) => {
+      if (done) return;
+      done = true;
+      URL.revokeObjectURL(url);
+      v.removeAttribute("src");
+      resolve(facts);
+    };
+    v.preload = "auto";
+    v.muted = true;
+    v.playsInline = true;
+    v.onloadedmetadata = () => {
+      try { v.currentTime = Math.min(0.1, (v.duration || 1) / 2); } catch { finish(null); }
+    };
+    v.onseeked = async () => {
+      const ms = isFinite(v.duration) ? Math.round(v.duration * 1000) : 0;
+      const [w, h] = fit(v.videoWidth || 1, v.videoHeight || 1);
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      let poster = null;
+      try {
+        canvas.getContext("2d").drawImage(v, 0, 0, w, h);
+        poster = await toJpeg(canvas);
+      } catch {}
+      finish({ ms, width: v.videoWidth || 0, height: v.videoHeight || 0, poster });
+    };
+    v.onerror = () => finish(null);
+    setTimeout(() => finish(null), 15000);
+    v.src = url;
+  });
+}
+
+async function photoSize(blob) {
+  try {
+    const image = await createImageBitmap(blob);
+    const size = { width: image.width, height: image.height };
+    if (image.close) image.close();
+    return size;
+  } catch {
+    return { width: 0, height: 0 };
+  }
+}
+
+// Encrypts and uploads the prepared file (window.GoofyCrypto.upload) with a poster for
+// videos. onProgress receives the fraction done (0..1) as a string. Resolves to a JSON
+// string: { media, poster, video, width, height, duration_ms } (media ids).
 export async function storyPublish(onProgress) {
   if (!pending) throw "Rien à publier.";
-  const bridge = window.GoofyBridge;
-  if (!bridge || !bridge.uploadBlob) throw "Échec de l'envoi.";
-  return bridge.uploadBlob(pending.blob, pending.name, (f) => { if (onProgress) onProgress(String(f)); });
+  const crypto = window.GoofyCrypto;
+  if (!crypto || !crypto.upload) throw "Le chiffrement n'est pas encore prêt.";
+  const progress = (f) => { if (onProgress) onProgress(String(f)); };
+  const { blob, name, video } = pending;
+  progress(0.05);
+  let facts = { width: 0, height: 0, duration_ms: 0, poster: null };
+  if (video) {
+    const found = await videoFacts(blob);
+    if (!found) throw "Vidéo illisible.";
+    if (found.ms > MAX_VIDEO_MS + 500) throw "Vidéo trop longue (30 s max).";
+    facts = { width: found.width, height: found.height, duration_ms: found.ms, poster: null };
+    if (found.poster) facts.poster = await crypto.upload(found.poster, "poster.jpg");
+  } else {
+    Object.assign(facts, await photoSize(blob));
+  }
+  progress(0.2);
+  const media = await crypto.upload(blob, name);
+  progress(1);
+  return JSON.stringify({ media, video, ...facts });
 }
 
 // Forgets the prepared photo or video (retake). The camera keeps running.

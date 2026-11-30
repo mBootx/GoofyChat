@@ -274,13 +274,16 @@ export function notesDiscard() {
   pending = null;
 }
 
-// Uploads the note's clip. onProgress receives the fraction sent (0..1) as a string.
-// Resolves to the media id.
+// Encrypts and uploads the note's clip (window.GoofyCrypto.upload). onProgress receives
+// the fraction done (0..1) as a string. Resolves to the media id (`e:…`).
 export async function notesUpload(onProgress) {
   if (!pending) throw "Aucune vidéo à envoyer.";
-  const bridge = window.GoofyBridge;
-  if (!bridge || !bridge.uploadBlob) throw "Échec de l'envoi.";
-  return bridge.uploadBlob(pending.blob, pending.name, (f) => { if (onProgress) onProgress(String(f)); });
+  const crypto = window.GoofyCrypto;
+  if (!crypto || !crypto.upload) throw "Le chiffrement n'est pas encore prêt.";
+  if (onProgress) onProgress("0.1");
+  const id = await crypto.upload(pending.blob, pending.name);
+  if (onProgress) onProgress("1");
+  return id;
 }
 
 // Stops the recording and the camera, and forgets the draft. The accepted clip stays.

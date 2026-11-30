@@ -32,8 +32,11 @@ const FONT_SAMPLE: &str = "Aa Bonjour !";
 // ---------------------------------------------------------------------------------------
 // Navigation between the menu and the category pages
 
+mod designer;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Category {
+    Styles,
     Identity,
     About,
     Fonts,
@@ -44,7 +47,8 @@ enum Category {
     Guestbook,
 }
 
-const CATEGORIES: [Category; 8] = [
+const CATEGORIES: [Category; 9] = [
+    Category::Styles,
     Category::Identity,
     Category::About,
     Category::Fonts,
@@ -58,6 +62,7 @@ const CATEGORIES: [Category; 8] = [
 impl Category {
     fn title(self) -> &'static str {
         match self {
+            Category::Styles => "Styles prêts",
             Category::Identity => "Identité",
             Category::About => "À propos",
             Category::Fonts => "Polices",
@@ -71,6 +76,7 @@ impl Category {
 
     fn icon(self) -> &'static str {
         match self {
+            Category::Styles => "sparkles",
             Category::Identity => "user",
             Category::About => "info",
             Category::Fonts => "text",
@@ -200,7 +206,8 @@ fn pick_image(ctx: Ctx, d: Draft, kind: &'static str) {
     };
     put(d.uploading, Some(kind));
     spawn_forever(async move {
-        let result = profile_upload(input, max as f64, types, error).await;
+        // The photo stays public; the banner is part of the sealed profile.
+        let result = profile_upload(input, max as f64, types, error, kind == "banner").await;
         put(d.uploading, None);
         match result {
             Ok(value) => {
@@ -232,17 +239,17 @@ fn upload_font(ctx: Ctx, d: Draft, card: bool) {
     let Some(file) = chosen_file(if card { CARD_FONT_INPUT } else { NAME_FONT_INPUT }) else { return };
     put(d.uploading, Some(if card { "card-font" } else { "name-font" }));
     spawn_forever(async move {
-        let result = fonts::upload_file_multipart(&ctx.token(), "/api/me/font", &file).await;
+        let result = encrypted_font(ctx, &file).await;
         put(d.uploading, None);
         match result {
-            Ok(media) => {
-                fonts::ensure_profile_font(&media.id);
+            Ok(id) => {
+                fonts::ensure_profile_font(&id);
                 if card {
-                    put(d.card_font_media, Some(media.id));
+                    put(d.card_font_media, Some(id));
                     put(d.drop_card_font_media, false);
                     ctx.notify("Police du profil importée !");
                 } else {
-                    put(d.name_font_media, Some(media.id));
+                    put(d.name_font_media, Some(id));
                     put(d.drop_name_font_media, false);
                     ctx.notify("Police du nom importée !");
                 }
@@ -256,15 +263,16 @@ fn upload_anthem(ctx: Ctx, d: Draft) {
     let Some(file) = chosen_file(ANTHEM_INPUT) else { return };
     put(d.uploading, Some("anthem"));
     spawn_forever(async move {
-        let result = fonts::upload_file_multipart(&ctx.token(), "/api/me/anthem-audio", &file).await;
+        let result = encrypted_anthem(ctx, &file).await;
         put(d.uploading, None);
         match result {
-            Ok(media) => {
-                let title = media.name.trim_end_matches(".mp3").trim_end_matches(".MP3").to_string();
+            Ok(media_id) => {
+                let name = file.name();
+                let title = name.trim_end_matches(".mp3").trim_end_matches(".MP3").to_string();
                 let mut custom = d.custom;
                 if let Ok(mut c) = custom.try_write() {
                     c.anthem = Some(ProfileAnthem::Audio {
-                        media_id: media.id,
+                        media_id,
                         title: if title.is_empty() { "Hymne MP3".into() } else { title },
                         artist: "Audio importé".into(),
                         start: 0,
@@ -275,6 +283,32 @@ fn upload_anthem(ctx: Ctx, d: Draft) {
             Err(err) => ctx.notify(err),
         }
     });
+}
+
+/// Checks a picked font and uploads it encrypted (it belongs to the sealed profile).
+async fn encrypted_font(ctx: Ctx, file: &web_sys::File) -> Result<String, String> {
+    if file.size() > limits::FONT_BYTES as f64 {
+        return Err("Police trop volumineuse (5 Mo max).".into());
+    }
+    let bytes = crate::local_store::read_file_bytes(file).await?;
+    let mime = fonts::detect_font_mime(&bytes)
+        .ok_or_else(|| "Format de police invalide (.ttf, .otf ou .woff2 requis).".to_string())?;
+    let stored = crate::e2ee::upload_bytes(ctx, &bytes, mime.into(), file.name()).await?;
+    Ok(stored.media().id)
+}
+
+/// Checks a picked MP3 and uploads it encrypted.
+async fn encrypted_anthem(ctx: Ctx, file: &web_sys::File) -> Result<String, String> {
+    if file.size() > limits::ANTHEM_BYTES as f64 {
+        return Err("Fichier audio trop volumineux (10 Mo max).".into());
+    }
+    let bytes = crate::local_store::read_file_bytes(file).await?;
+    let mp3 = bytes.starts_with(b"ID3") || (bytes.len() > 1 && bytes[0] == 0xff && bytes[1] & 0xe0 == 0xe0);
+    if !mp3 {
+        return Err("Choisissez un fichier MP3.".into());
+    }
+    let stored = crate::e2ee::upload_bytes(ctx, &bytes, "audio/mpeg".into(), file.name()).await?;
+    Ok(stored.media().id)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -290,6 +324,8 @@ fn effect_label(id: &str) -> &'static str {
         "glitch" => "Glitch",
         "fire" => "Feu",
         "wave" => "Vague",
+        "aurora" => "Aurore",
+        "chrome" => "Chrome",
         _ => "Effet",
     }
 }
@@ -305,6 +341,11 @@ fn frame_label(id: &str) -> &'static str {
         "pixel" => "Pixel",
         "cyber" => "Cyber",
         "gold" => "Or",
+        "aurora" => "Aurore",
+        "ice" => "Glace",
+        "love" => "Cœur",
+        "galaxy" => "Galaxie",
+        "custom" => "✎ Perso",
         _ => "Cadre",
     }
 }
@@ -329,6 +370,11 @@ fn particle_label(id: &str) -> &'static str {
         "sakura" => "Sakura",
         "confetti" => "Confettis",
         "sparkles" => "Paillettes",
+        "hearts" => "Cœurs",
+        "bubbles" => "Bulles",
+        "fireflies" => "Lucioles",
+        "rain" => "Pluie",
+        "custom" => "✎ Perso",
         _ => "Effet",
     }
 }
@@ -368,6 +414,7 @@ fn join(parts: Vec<String>) -> String {
 fn summary(category: Category, d: &Draft) -> String {
     let c = d.custom.read();
     match category {
+        Category::Styles => format!("{} looks en un geste, ou les vôtres", designer::PRESETS.len()),
         Category::Identity => {
             let media = match (d.shown_avatar().is_some(), d.shown_banner().is_some()) {
                 (true, true) => "photo et bannière",
@@ -443,6 +490,8 @@ fn summary(category: Category, d: &Draft) -> String {
 pub fn EditProfile() -> Element {
     let ctx = use_context::<Ctx>();
     let Some(user) = ctx.session.read().as_ref().map(|s| s.user.clone()) else { return rsx! {} };
+    // Fonts, colours and frame come from the sealed profile.
+    let user = crate::e2ee::dress(&user);
     let draft = use_hook(|| Draft {
         name: Signal::new(user.display_name.clone()),
         bio: Signal::new(String::new()),
@@ -477,13 +526,17 @@ pub fn EditProfile() -> Element {
     use_hook(move || {
         spawn(async move {
             match api::get::<UserProfile>(&ctx.token(), &format!("/api/users/{me}")).await {
-                Ok(profile) => {
+                Ok(mut profile) => {
+                    crate::e2ee::dress_profile(ctx, &mut profile);
                     let mut d = draft;
                     d.bio.set(profile.bio);
                     d.saved_banner.set(profile.banner);
                     d.joined.set(profile.joined_at);
                     d.custom.set(profile.custom);
-                    // The stored session may predate the profile font.
+                    // The stored session may predate the sealed profile.
+                    d.name_font.set(profile.user.name_font);
+                    d.name_color.set(profile.user.name_color);
+                    d.name_font_media.set(profile.user.name_font_media);
                     d.card_font.set(profile.user.profile_font);
                     d.card_font_media.set(profile.user.profile_font_media);
                 }
@@ -515,6 +568,7 @@ pub fn EditProfile() -> Element {
         name_color_2: c.name_color_2.clone(),
         avatar_frame: c.avatar_frame.clone(),
         avatar_frame_color: c.avatar_frame_color.clone(),
+        avatar_frame_custom: c.custom_frame.clone().filter(|_| c.avatar_frame == "custom"),
         avatar_shape: c.avatar_shape.clone(),
         status_emoji: c.status_emoji.clone(),
         ..user.clone()
@@ -533,34 +587,51 @@ pub fn EditProfile() -> Element {
         if *saving.peek() || d.uploading.peek().is_some() {
             return;
         }
+        let mut custom = d.custom.cloned();
+        if let Err(e) = custom.validate() {
+            ctx.notify(e);
+            return;
+        }
         saving.set(true);
-        let profile = Profile {
+        // Public: the display name and the photo. Everything else is sealed for friends.
+        let public = Profile {
             display_name: d.name.cloned().trim().to_string(),
             avatar_id: d.new_avatar.cloned(),
             remove_avatar: d.drop_avatar.cloned() && d.new_avatar.peek().is_none(),
-            bio: Some(d.bio.cloned().trim().to_string()),
-            banner_id: d.new_banner.cloned(),
-            remove_banner: d.drop_banner.cloned() && d.new_banner.peek().is_none(),
-            name_font: Some(d.name_font.cloned()),
-            name_color: Some(d.name_color.cloned().to_lowercase()),
-            name_font_media: d.name_font_media.cloned(),
-            remove_name_font_media: d.drop_name_font_media.cloned(),
-            profile_font: Some(d.card_font.cloned()),
-            profile_font_media: d.card_font_media.cloned(),
-            remove_profile_font_media: d.drop_card_font_media.cloned(),
-            custom: Some(d.custom.cloned()),
+            ..Default::default()
+        };
+        let sealed = crate::e2ee::SealedProfile {
+            bio: d.bio.cloned().trim().to_string(),
+            banner: d.shown_banner(),
+            name_font: d.name_font.cloned(),
+            name_color: d.name_color.cloned().to_lowercase(),
+            name_font_media: d.shown_name_font_media(),
+            profile_font: d.card_font.cloned(),
+            profile_font_media: d.shown_card_font_media(),
+            custom,
+            files: vec![],
         };
         spawn_forever(async move {
-            match api::put::<_, User>(&ctx.token(), "/api/me", &profile).await {
-                Ok(user) => {
-                    ctx.set_user(user);
+            let result = async {
+                let user = api::put::<_, User>(&ctx.token(), "/api/me", &public).await.map_err(|e| {
+                    if e.status == 401 {
+                        ctx.fail(e.clone());
+                    }
+                    e.message
+                })?;
+                ctx.set_user(user);
+                crate::e2ee::save_profile(ctx, sealed).await
+            }
+            .await;
+            match result {
+                Ok(()) => {
                     ctx.notify("Profil enregistré.");
                     // Leave the screen, not just the open category.
                     *PICKER.write() = None;
                     *OPEN.write() = None;
                     ctx.back();
                 }
-                Err(e) => ctx.fail(e),
+                Err(e) => ctx.notify(e),
             }
             put(saving, false);
         });
@@ -576,6 +647,7 @@ pub fn EditProfile() -> Element {
         None => rsx! { CategoryMenu {} },
         Some(category) => {
             let body = match category {
+                Category::Styles => rsx! { designer::StylesPage {} },
                 Category::Identity => rsx! { IdentityPage {} },
                 Category::About => rsx! { AboutPage {} },
                 Category::Fonts => rsx! { FontsPage {} },
@@ -1187,12 +1259,20 @@ fn AvatarPage() -> Element {
             div { class: "fx-pills",
                 for fr in AVATAR_FRAMES {
                     button { key: "{fr}", class: ui::pick(c.avatar_frame == fr, "filter-chip on", "filter-chip"),
-                        onclick: move |_| d.custom.write().avatar_frame = fr.to_string(),
+                        onclick: move |_| {
+                            let mut w = d.custom.write();
+                            w.avatar_frame = fr.to_string();
+                            if fr == "custom" && w.custom_frame.is_none() {
+                                w.custom_frame = Some(proto::CustomFrame::default());
+                            }
+                        },
                         "{frame_label(fr)}"
                     }
                 }
             }
-            if !c.avatar_frame.is_empty() {
+            if c.avatar_frame == "custom" {
+                designer::FrameDesigner {}
+            } else if !c.avatar_frame.is_empty() {
                 div { class: "edit-row",
                     input { class: "mini-color", r#type: "color", title: "Couleur du cadre",
                         value: if c.avatar_frame_color.is_empty() { "#6c4cf1" } else { c.avatar_frame_color.as_str() },
@@ -1243,12 +1323,20 @@ fn BannerPage() -> Element {
             div { class: "fx-pills",
                 for pt in PARTICLE_TYPES {
                     button { key: "{pt}", class: ui::pick(c.particles == pt, "filter-chip on", "filter-chip"),
-                        onclick: move |_| d.custom.write().particles = pt.to_string(),
+                        onclick: move |_| {
+                            let mut w = d.custom.write();
+                            w.particles = pt.to_string();
+                            if pt == "custom" && w.custom_particles.is_none() {
+                                w.custom_particles = Some(proto::CustomParticles::default());
+                            }
+                        },
                         "{particle_label(pt)}"
                     }
                 }
             }
-            if !c.particles.is_empty() {
+            if c.particles == "custom" {
+                designer::ParticleDesigner {}
+            } else if !c.particles.is_empty() {
                 div { class: "edit-row",
                     input { class: "mini-color", r#type: "color", title: "Couleur des particules",
                         value: if c.particles_color.is_empty() { "#ffffff" } else { c.particles_color.as_str() },
@@ -1299,7 +1387,7 @@ fn BannerPage() -> Element {
                             }
                             div { class: "ring-start",
                                 span { "Taille : {st.scale:.1}×" }
-                                input { r#type: "range", min: "4", max: "22", value: "{(st.scale * 10.0).round()}",
+                                input { r#type: "range", min: "4", max: "20", value: "{(st.scale * 10.0).round()}",
                                     oninput: move |e| { if let Ok(v) = e.value().parse::<f32>() { if let Some(s) = d.custom.write().stickers.get_mut(idx) { s.scale = v / 10.0; } } } }
                             }
                             div { class: "ring-start",

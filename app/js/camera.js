@@ -114,12 +114,25 @@ function setShot(blob, name, video) {
 export async function cameraShoot() {
   const el = document.getElementById(videoId);
   if (!el || !el.videoWidth) throw "La caméra n'est pas prête.";
-  const w = el.videoWidth, h = el.videoHeight;
-  const scale = Math.min(1, MAX_SIDE / Math.max(w, h));
+  // The photo is exactly what the preview shows: the same crop (the preview is
+  // object-fit: cover) and, for the front camera, the same mirror image.
+  const vw = el.videoWidth, vh = el.videoHeight;
+  const box = el.getBoundingClientRect();
+  const view = box.width > 0 && box.height > 0 ? box.width / box.height : vw / vh;
+  let sw = vw, sh = vh;
+  if (vw / vh > view) sw = Math.round(vh * view);
+  else sh = Math.round(vw / view);
+  const sx = Math.round((vw - sw) / 2), sy = Math.round((vh - sh) / 2);
+  const scale = Math.min(1, MAX_SIDE / Math.max(sw, sh));
   const canvas = document.createElement("canvas");
-  canvas.width = Math.round(w * scale);
-  canvas.height = Math.round(h * scale);
-  canvas.getContext("2d").drawImage(el, 0, 0, canvas.width, canvas.height);
+  canvas.width = Math.round(sw * scale);
+  canvas.height = Math.round(sh * scale);
+  const g = canvas.getContext("2d");
+  if (facing === "user") {
+    g.translate(canvas.width, 0);
+    g.scale(-1, 1);
+  }
+  g.drawImage(el, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
   const blob = await new Promise((done) => canvas.toBlob(done, "image/jpeg", QUALITY));
   if (!blob) throw "La photo n'a pas pu être prise.";
   return setShot(blob, "photo.jpg", false);
@@ -288,12 +301,16 @@ export function cameraShutter(buttonId, maxMs, callback) {
   };
 }
 
-// Uploads the shot; onProgress(fraction as a string). Resolves to the media id.
+// Encrypts and uploads the shot (window.GoofyCrypto, e2ee/files.rs); onProgress(fraction
+// as a string). Resolves to the media id.
 export async function cameraSend(onProgress) {
   const current = shot;
   if (!current) throw "Rien à envoyer.";
-  if (!window.GoofyBridge) throw "Échec de l'envoi.";
-  return window.GoofyBridge.uploadBlob(current.blob, current.name, (f) => onProgress?.(String(f)));
+  if (!window.GoofyCrypto) throw "Le chiffrement n'est pas encore prêt.";
+  onProgress?.("0.1");
+  const id = await window.GoofyCrypto.upload(current.blob, current.name);
+  onProgress?.("1");
+  return id;
 }
 
 // Back to the live preview.

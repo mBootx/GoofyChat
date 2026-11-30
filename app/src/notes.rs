@@ -15,7 +15,7 @@ use crate::{
 use dioxus::prelude::*;
 use futures_util::StreamExt;
 use gloo_timers::future::TimeoutFuture;
-use proto::{limits, NewConversation, NewMessage, NewNote, Note, NoteEntry, Sticker, Track, User};
+use proto::{limits, NewConversation, NewMessage, Note, NoteEntry, Sticker, Track, User};
 use wasm_bindgen::prelude::*;
 
 /// Short video capture, pick, upload and playback (`js/notes.js`). Errors are French strings.
@@ -104,6 +104,9 @@ pub async fn load(mut ctx: Ctx) {
     match api::get::<Vec<NoteEntry>>(&ctx.token(), "/api/notes").await {
         Ok(mut list) => {
             list.retain(|e| live(&e.note));
+            for entry in list.iter_mut() {
+                crate::e2ee::open_note(ctx, entry);
+            }
             sort(&mut list, ctx.my_id());
             ctx.notes.set(list);
         }
@@ -113,7 +116,11 @@ pub async fn load(mut ctx: Ctx) {
 }
 
 /// `ServerEvent::Note`: insert or replace the author's note.
-pub fn on_note(mut ctx: Ctx, entry: NoteEntry) {
+pub fn on_note(mut ctx: Ctx, mut entry: NoteEntry) {
+    // Already opened when it is the user's own note just posted.
+    if entry.note.text.is_empty() && entry.note.track.is_none() && entry.note.sticker.is_none() && entry.note.video.is_none() {
+        crate::e2ee::open_note(ctx, &mut entry);
+    }
     let me = ctx.my_id();
     let mut list = ctx.notes.write();
     list.retain(|e| e.user.id != entry.user.id && live(&e.note));
@@ -525,12 +532,13 @@ pub fn NoteEditor() -> Element {
         busy.set(true);
         let mut attachment = attachment;
         spawn(async move {
-            let mut note = NewNote { text: body, ..Default::default() };
+            // E2EE: the whole note is sealed with the user's audience key.
+            let (mut track, mut sticker, mut video) = (None, None, None);
             match current {
                 Attachment::None => {}
-                Attachment::Track(track) => note.track_id = Some(track.id),
-                Attachment::Sticker(sticker) => note.sticker_id = Some(sticker.id),
-                Attachment::Video { media_id: Some(id), .. } => note.video_media_id = Some(id),
+                Attachment::Track(t) => track = Some(t),
+                Attachment::Sticker(s) => sticker = Some(s.media),
+                Attachment::Video { media_id: Some(id), .. } => video = Some(id),
                 Attachment::Video { url, media_id: None } => {
                     progress.set(Some(0.0));
                     let (callback, mut fractions) = crate::channel();
@@ -549,7 +557,7 @@ pub fn NoteEditor() -> Element {
                             let id = id.as_string().unwrap_or_default();
                             // A retry after a failed share does not upload again.
                             attachment.set(Attachment::Video { url, media_id: Some(id.clone()) });
-                            note.video_media_id = Some(id);
+                            video = Some(id);
                         }
                         Err(e) => {
                             progress.set(None);
@@ -560,16 +568,16 @@ pub fn NoteEditor() -> Element {
                     }
                 }
             }
-            match api::put::<_, NoteEntry>(&ctx.token(), "/api/notes", &note).await {
+            match crate::e2ee::post_note(ctx, body, track, sticker, video).await {
                 Ok(entry) => {
                     on_note(ctx, entry);
                     ctx.notify("Note partagée");
                     close(ctx, closing);
                 }
-                Err(f) => {
+                Err(e) => {
                     progress.set(None);
                     busy.set(false);
-                    ctx.fail(f);
+                    ctx.notify(e);
                 }
             }
         });

@@ -2,7 +2,7 @@ use crate::{
     api::{is_blocked, member_ids},
     auth::user_for_token,
     friends, presence,
-    state::{AppState, PendingCall, RING_TIMEOUT},
+    state::{AppState, GroupCall, PendingCall, RING_TIMEOUT},
 };
 use axum::{
     extract::{
@@ -43,9 +43,13 @@ async fn run(state: AppState, mut socket: WebSocket) {
     let Ok(Some(Ok(first))) = timeout(Duration::from_secs(10), socket.recv()).await else {
         return;
     };
-    let Some(ClientEvent::Auth { token }) = parse(first) else {
+    let Some(ClientEvent::Auth { token, version }) = parse(first) else {
         return;
     };
+    if crate::version::refused(&state, Some(&version)) {
+        let _ = push(&mut socket, &ServerEvent::Outdated).await;
+        return;
+    }
     let Ok(user) = user_for_token(&state, &token).await else {
         return;
     };
@@ -124,8 +128,16 @@ async fn run(state: AppState, mut socket: WebSocket) {
         }
     }
     drop(rx);
-    if let Some(list) = state.sockets.lock().unwrap().get_mut(&user.id) {
-        list.retain(|t| !t.is_closed());
+    let gone = match state.sockets.lock().unwrap().get_mut(&user.id) {
+        Some(list) => {
+            list.retain(|t| !t.is_closed());
+            list.is_empty()
+        }
+        None => true,
+    };
+    // The last device went: its group calls lose it.
+    if gone {
+        leave_group_calls(&state, &user).await;
     }
     if active {
         presence::deactivate(&state, user.id);
@@ -170,8 +182,13 @@ async fn typing(state: &AppState, from: i64, conversation_id: i64) {
     }
 }
 
-/// Forwards call signalling to the other member of a one-to-one conversation.
-async fn relay(state: &AppState, from: &User, signal: CallSignal) {
+/// Forwards call ringing and hangup to the other member of a one-to-one conversation, or
+/// within a group conversation's call. SDP offers/answers, ICE candidates and screen-share
+/// stream ids travel end-to-end as Olm to-device messages and are never relayed here.
+pub(crate) async fn relay(state: &AppState, from: &User, signal: CallSignal) {
+    if matches!(signal.action, CallAction::Offer | CallAction::Answer | CallAction::Ice | CallAction::Screen) {
+        return;
+    }
     if signal.call_id.len() > 64
         || !state.allow(from.id.to_string(), "signal", 120, Duration::from_secs(10))
     {
@@ -180,7 +197,17 @@ async fn relay(state: &AppState, from: &User, signal: CallSignal) {
     let Ok(members) = member_ids(state, signal.conversation_id).await else {
         return;
     };
-    if members.len() != 2 || !members.contains(&from.id) {
+    if !members.contains(&from.id) {
+        return;
+    }
+    let found: Result<Option<(bool,)>, _> = sqlx::query_as("SELECT is_group FROM conversations WHERE id = ?")
+        .bind(signal.conversation_id)
+        .fetch_optional(&state.db)
+        .await;
+    if matches!(found, Ok(Some((true,)))) {
+        return relay_group(state, from, &members, signal).await;
+    }
+    if members.len() != 2 {
         return;
     }
     let Some(&to) = members.iter().find(|&&id| id != from.id) else {
@@ -218,5 +245,127 @@ async fn relay(state: &AppState, from: &User, signal: CallSignal) {
     // Tell the user's other devices to stop ringing.
     if answered {
         state.send(&[from.id], &event);
+    }
+}
+
+/// The members of a group, other than `from`, that `from` may reach (no block either way).
+async fn reachable(state: &AppState, from: i64, members: &[i64]) -> Vec<i64> {
+    let mut out = Vec::new();
+    for &m in members.iter().filter(|&&m| m != from) {
+        if matches!(is_blocked(state, from, m).await, Ok(false)) {
+            out.push(m);
+        }
+    }
+    out
+}
+
+fn group_signal(call_id: String, conversation_id: i64, action: CallAction, video: bool, payload: serde_json::Value) -> CallSignal {
+    CallSignal { call_id, conversation_id, action, video, payload, to: None, group: true }
+}
+
+/// Group calls are a mesh. Invite rings every member and opens the call; Accept joins it,
+/// and the participants already in it then send an offer to the newcomer (so two offers
+/// never cross); Offer, Answer and ICE go to the one participant in `to`; Hangup leaves,
+/// and the last one out stops the ringing everywhere.
+async fn relay_group(state: &AppState, from: &User, members: &[i64], mut signal: CallSignal) {
+    signal.group = true;
+    let conv = signal.conversation_id;
+    let event = |s: CallSignal| ServerEvent::Call { from: from.clone(), signal: s };
+    match signal.action {
+        CallAction::Invite => {
+            let ongoing = {
+                let mut calls = state.group_calls.lock().unwrap();
+                match calls.get(&conv) {
+                    Some(c) if c.participants.contains(&from.id) => return,
+                    Some(c) => Some((c.call_id.clone(), c.video)),
+                    None => {
+                        let call = GroupCall { call_id: signal.call_id.clone(), video: signal.video, participants: vec![from.id] };
+                        calls.insert(conv, call);
+                        None
+                    }
+                }
+            };
+            match ongoing {
+                // A call is already under way here: the caller is told to join it.
+                Some((call_id, video)) => {
+                    let join = group_signal(call_id, conv, CallAction::Invite, video, serde_json::json!({ "ongoing": true }));
+                    state.send(&[from.id], &event(join));
+                }
+                None => {
+                    let to = reachable(state, from.id, members).await;
+                    state.send(&to, &event(signal));
+                }
+            }
+        }
+        CallAction::Accept => {
+            let joined = {
+                let mut calls = state.group_calls.lock().unwrap();
+                match calls.get_mut(&conv).filter(|c| c.call_id == signal.call_id) {
+                    None => Err("ended"),
+                    Some(c) if c.participants.contains(&from.id) => return,
+                    Some(c) if c.participants.len() >= proto::GROUP_CALL_MAX => Err("full"),
+                    Some(c) => {
+                        let others = c.participants.clone();
+                        c.participants.push(from.id);
+                        Ok(others)
+                    }
+                }
+            };
+            match joined {
+                Ok(others) => {
+                    let to = reachable(state, from.id, &others).await;
+                    state.send(&to, &event(signal.clone()));
+                    // The user's other devices stop ringing.
+                    state.send(&[from.id], &event(signal));
+                }
+                Err(reason) => {
+                    let action = if reason == "full" { CallAction::Reject } else { CallAction::Hangup };
+                    let no = group_signal(signal.call_id, conv, action, signal.video, serde_json::json!({ "reason": reason }));
+                    state.send(&[from.id], &event(no));
+                }
+            }
+        }
+        // Only the user's other devices hear of a refusal.
+        CallAction::Reject => state.send(&[from.id], &event(signal)),
+        CallAction::Hangup => {
+            let rest = {
+                let mut calls = state.group_calls.lock().unwrap();
+                let Some(c) = calls.get_mut(&conv).filter(|c| c.call_id == signal.call_id) else { return };
+                if !c.participants.contains(&from.id) {
+                    return;
+                }
+                c.participants.retain(|&p| p != from.id);
+                let rest = c.participants.clone();
+                if rest.is_empty() {
+                    calls.remove(&conv);
+                }
+                rest
+            };
+            let to = if rest.is_empty() { reachable(state, from.id, members).await } else { rest };
+            state.send(&to, &event(signal));
+        }
+        CallAction::Offer | CallAction::Answer | CallAction::Ice | CallAction::Screen => {}
+    }
+}
+
+/// A user whose last device disconnected leaves every group call they were in.
+pub(crate) async fn leave_group_calls(state: &AppState, user: &User) {
+    let left: Vec<(i64, String, Vec<i64>)> = {
+        let mut calls = state.group_calls.lock().unwrap();
+        let mut left = Vec::new();
+        calls.retain(|&conv, c| {
+            if !c.participants.contains(&user.id) {
+                return true;
+            }
+            c.participants.retain(|&p| p != user.id);
+            left.push((conv, c.call_id.clone(), c.participants.clone()));
+            !c.participants.is_empty()
+        });
+        left
+    };
+    for (conv, call_id, rest) in left {
+        let to = if rest.is_empty() { member_ids(state, conv).await.unwrap_or_default() } else { rest };
+        let signal = group_signal(call_id, conv, CallAction::Hangup, false, serde_json::json!({ "reason": "offline" }));
+        state.send(&to, &ServerEvent::Call { from: user.clone(), signal });
     }
 }

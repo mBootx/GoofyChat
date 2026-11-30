@@ -1,0 +1,29 @@
+[package]
+name = "crypto"
+version = "0.1.0"
+edition = "2021"
+description = "End-to-end encryption of Goofy Chat (docs/plan-e2ee.md). Used by the app only."
+
+[dependencies]
+# Olm (device to device) and Megolm (conversations). Default features left out: no libolm
+# pickles, and no precomputed tables (they make the wasm much bigger).
+vodozemac = { version = "0.11.2", default-features = false }
+getrandom = "0.4"
+# "alloc" only: the default "getrandom" feature pulls getrandom 0.2, which breaks wasm.
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+hkdf = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = "1"
+
+# The browser's crypto.getRandomValues inside the app.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+vodozemac = { version = "0.11.2", default-features = false, features = ["wasm_js"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
+
+[profile.test]
+# Argon2 and Olm are slow without optimisations.
+opt-level = 2

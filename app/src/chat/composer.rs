@@ -89,6 +89,15 @@ pub fn Composer(
                 return;
             }
             spawn(async move {
+                // Encrypted messages are edited by an encrypted event.
+                if crate::e2ee::is_event(original.id) {
+                    if let Err(e) = crate::e2ee::edit(ctx, id, original.id, body.clone()).await {
+                        ctx.notify(e);
+                        editing.set(Some(original));
+                        draft.set(body);
+                    }
+                    return;
+                }
                 let path = format!("/api/messages/{}", original.id);
                 match api::put::<_, Message>(&ctx.token(), &path, &EditMessage { body: body.clone() }).await {
                     Ok(updated) => {
@@ -170,6 +179,7 @@ pub fn Composer(
 
             match res {
                 Ok(tf) => {
+                    crate::e2ee::remember_temp(&tf);
                     let message = NewMessage {
                         temp_file_id: Some(tf.id),
                         reply_to,

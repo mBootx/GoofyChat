@@ -607,6 +607,10 @@ export async function stickerExport(id, side, bytes, onProgress) {
   const out = build(s, side);
   if (!out) throw s.cut ? "Entoure d'abord ce que tu veux garder." : "Cette image est vide.";
   const { blob, name } = await encode(out, bytes);
-  if (!window.GoofyBridge) throw "Échec de l'envoi.";
-  return window.GoofyBridge.uploadBlob(blob, name, (f) => onProgress?.(String(f)));
+  const crypto = window.GoofyCrypto;
+  if (!crypto?.upload) throw "Le chiffrement n'est pas encore prêt.";
+  onProgress?.("0.2");
+  const media = await crypto.upload(blob, name);
+  onProgress?.("1");
+  return media;
 }

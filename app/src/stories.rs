@@ -16,7 +16,8 @@ use crate::{
 use dioxus::prelude::*;
 use futures_util::StreamExt;
 use gloo_timers::future::TimeoutFuture;
-use proto::{limits, NewStory, Story, StoryPage, StoryReel, StoryState, User};
+use proto::{limits, Story, StoryPage, StoryReel, StoryState, User};
+use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 
 /// Capture, pick, upload and video controls (`js/stories.js`). Errors are French strings.
@@ -86,9 +87,27 @@ static ARCHIVE_OPEN: GlobalSignal<Option<i64>> = Signal::global(|| None);
 /// stories: errors other than a bad session are ignored.
 pub async fn load(mut ctx: Ctx) {
     match api::get::<Vec<StoryReel>>(&ctx.token(), "/api/stories").await {
-        Ok(reels) => ctx.stories.set(reels),
+        Ok(mut reels) => {
+            for reel in &mut reels {
+                for story in &mut reel.stories {
+                    crate::e2ee::open_story(ctx, story);
+                }
+            }
+            ctx.stories.set(reels);
+        }
         Err(f) if f.status == 401 => ctx.fail(f),
         Err(_) => {}
+    }
+}
+
+/// Re-attempts decryption on any loaded archived stories after new audience keys arrive.
+pub fn reopen_archive(ctx: Ctx) {
+    if !ARCHIVE.peek().loaded {
+        return;
+    }
+    let mut archive = ARCHIVE.write();
+    for story in &mut archive.stories {
+        crate::e2ee::open_story(ctx, story);
     }
 }
 
@@ -98,7 +117,7 @@ fn refresh_unseen(reel: &mut StoryReel) {
 
 /// The story can be shown (files exist): live, or archived for its author.
 fn playable(story: &Story) -> bool {
-    matches!(story.state, StoryState::Live | StoryState::Archived)
+    matches!(story.state, StoryState::Live | StoryState::Archived) && (story.sealed.is_none() || story.media.is_some())
 }
 
 fn first_unseen(reel: &StoryReel) -> usize {
@@ -107,7 +126,8 @@ fn first_unseen(reel: &StoryReel) -> usize {
 
 /// `ServerEvent::Story` (and local publishes): insert or replace in the reels, or remove it
 /// when it is no longer live, processing or failed; keeps the archive screen current.
-pub fn on_story(mut ctx: Ctx, story: Story, user: User) {
+pub fn on_story(mut ctx: Ctx, mut story: Story, user: User) {
+    crate::e2ee::open_story(ctx, &mut story);
     let me = ctx.my_id();
     let author = story.user_id;
     if author == me {
@@ -126,7 +146,6 @@ pub fn on_story(mut ctx: Ctx, story: Story, user: User) {
         }
         return;
     }
-    let mut story = story;
     if author == me {
         story.seen = true;
     }
@@ -220,22 +239,36 @@ fn mark_seen(mut ctx: Ctx, author: i64, id: i64) {
 // ---- helpers ----
 
 fn media_url(story: &Story) -> String {
-    format!("{}/api/stories/{}/media?k={}", api::SERVER, story.id, story.key)
+    if let Some(media) = &story.media {
+        api::media_url(&media.id)
+    } else if story.sealed.is_some() {
+        String::new()
+    } else {
+        format!("{}/api/stories/{}/media?k={}", api::SERVER, story.id, story.key)
+    }
 }
 
 fn poster_url(story: &Story) -> String {
-    format!("{}/api/stories/{}/poster?k={}", api::SERVER, story.id, story.key)
+    if let Some(poster) = &story.poster {
+        api::media_url(&poster.id)
+    } else if story.sealed.is_some() {
+        String::new()
+    } else {
+        format!("{}/api/stories/{}/poster?k={}", api::SERVER, story.id, story.key)
+    }
 }
 
 /// A still for grids and tiles: the photo itself, or the video's poster.
 fn thumb_url(story: &Story) -> Option<String> {
     if !playable(story) {
-        None
-    } else if story.is_video {
-        story.has_poster.then(|| poster_url(story))
-    } else {
-        Some(media_url(story))
+        return None;
     }
+    let url = if story.is_video {
+        story.has_poster.then(|| poster_url(story))?
+    } else {
+        media_url(story)
+    };
+    (!url.is_empty()).then_some(url)
 }
 
 /// How long the story stays on screen.
@@ -960,6 +993,15 @@ fn StoryMedia(story: Story, buffering: Signal<bool>, broken: Signal<bool>, on_en
             }
         };
     }
+    if story.sealed.is_some() && story.media.is_none() {
+        return rsx! {
+            div { class: "story-placeholder",
+                span { class: "spinner" }
+                b { "🔒 Story chiffrée" }
+                p { "En attente de la clé de chiffrement…" }
+            }
+        };
+    }
     if broken() {
         return rsx! {
             div { class: "story-placeholder",
@@ -969,6 +1011,14 @@ fn StoryMedia(story: Story, buffering: Signal<bool>, broken: Signal<bool>, on_en
         };
     }
     let src = media_url(&story);
+    if src.is_empty() {
+        return rsx! {
+            div { class: "story-placeholder",
+                span { class: "spinner" }
+                b { "Déchiffrement…" }
+            }
+        };
+    }
     let fail = move |_| {
         broken.set(true);
         buffering.set(false);
@@ -984,7 +1034,11 @@ fn StoryMedia(story: Story, buffering: Signal<bool>, broken: Signal<bool>, on_en
     let layers = story.layers.clone();
     let show_layers = !layers.is_empty() && ratio() > 0.0;
     let with_music = story.track.is_some();
-    let poster = if story.is_video && story.has_poster { poster_url(&story) } else { String::new() };
+    let poster = if story.is_video && story.has_poster {
+        Some(poster_url(&story)).filter(|u| !u.is_empty())
+    } else {
+        None
+    };
     rsx! {
         if let Some(style) = ambient {
             div { class: "story-ambient", style }
@@ -1236,7 +1290,6 @@ impl Composer {
         if self.progress.peek().is_some() {
             return;
         }
-        let video = matches!(*self.shot.peek(), Shot::Video(_));
         let decor = self.decor.peek().clone();
         self.progress.set(Some(0.0));
         let (callback, mut fractions) = crate::channel();
@@ -1253,30 +1306,55 @@ impl Composer {
         });
         let ctx = self.ctx;
         spawn(async move {
-            let media_id = match upload(&callback).await {
-                Ok(id) => id.as_string().unwrap_or_default(),
+            #[derive(Deserialize)]
+            struct Uploaded {
+                media: String,
+                poster: Option<String>,
+                video: bool,
+                width: i64,
+                height: i64,
+                duration_ms: i64,
+            }
+            let raw = match upload(&callback).await {
+                Ok(json) => json.as_string().unwrap_or_default(),
                 Err(e) => {
                     self.progress.set(None);
                     ctx.notify(reason(e, "Échec de l'envoi."));
                     return;
                 }
             };
-            let story = NewStory { media_id, layers: decor.layers, track_id: decor.track.map(|t| t.id) };
-            match api::post::<_, Story>(&ctx.token(), "/api/stories", &story).await {
+            let post = async {
+                let uploaded: Uploaded = serde_json::from_str(&raw).map_err(|_| "Échec de l'envoi.".to_string())?;
+                let media = Some(crate::e2ee::encrypted(ctx, &uploaded.media).await?);
+                let poster = match &uploaded.poster {
+                    Some(id) => Some(crate::e2ee::encrypted(ctx, id).await?),
+                    None => None,
+                };
+                let sealed = crate::e2ee::SealedStory {
+                    media,
+                    poster,
+                    video: uploaded.video,
+                    width: uploaded.width,
+                    height: uploaded.height,
+                    duration_ms: uploaded.duration_ms,
+                    layers: decor.layers,
+                    track: decor.track,
+                    files: vec![],
+                };
+                crate::e2ee::post_story(ctx, sealed).await
+            }
+            .await;
+            match post {
                 Ok(story) => {
                     if let Some(user) = me(ctx) {
                         on_story(ctx, story, user);
                     }
-                    ctx.notify(if video {
-                        "Vidéo envoyée : elle sera en ligne dans quelques instants."
-                    } else {
-                        "Story publiée pour 24 h."
-                    });
+                    ctx.notify("Story publiée pour 24 h.");
                     ctx.close_overlay();
                 }
-                Err(f) => {
+                Err(e) => {
                     self.progress.set(None);
-                    ctx.fail(f);
+                    ctx.notify(e);
                 }
             }
         });
@@ -1442,7 +1520,10 @@ pub fn StoryArchive() -> Element {
             let result = api::get::<StoryPage>(&ctx.token(), &path).await;
             loading.set(false);
             match result {
-                Ok(page) => {
+                Ok(mut page) => {
+                    for story in &mut page.stories {
+                        crate::e2ee::open_story(ctx, story);
+                    }
                     let mut archive = ARCHIVE.write();
                     for story in page.stories {
                         if !archive.stories.iter().any(|s| s.id == story.id) {

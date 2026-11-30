@@ -35,6 +35,9 @@ windows = "0.62"
 # WebKitGTK. webkit2gtk must match the version used by wry (see Cargo.lock).
 [target.'cfg(target_os = "linux")'.dependencies]
 notify-rust = "4"
+# Start with the session from inside a Flatpak (Background portal). Already in the
+# build through tauri-plugin-single-instance.
+zbus = "5"
 webkit2gtk = { version = "2.0", features = ["v2_40"] }
 
 [profile.release]

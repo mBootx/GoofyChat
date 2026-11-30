@@ -10,7 +10,7 @@ use crate::{
 use dioxus::core::spawn_forever;
 use dioxus::prelude::*;
 use futures_util::StreamExt;
-use proto::{limits, NewSticker, Sticker};
+use proto::{limits, Sticker};
 use std::cell::Cell;
 use wasm_bindgen::prelude::*;
 
@@ -39,15 +39,13 @@ extern "C" {
     async fn sticker_export(id: &str, side: f64, bytes: f64, on_progress: &JsValue) -> Result<JsValue, JsValue>;
 }
 
-/// Loads `GET /api/stickers` into `ctx.stickers`.
+/// Loads the sticker library (encrypted account data + any legacy stickers) into `ctx.stickers`.
 pub async fn load(ctx: Ctx) {
-    match api::get::<Vec<Sticker>>(&ctx.token(), "/api/stickers").await {
+    match crate::e2ee::load_stickers(ctx).await {
         Ok(list) => {
             let mut stickers = ctx.stickers;
             stickers.set(list);
         }
-        // A server older than 0.5.0: no library, nothing to report.
-        Err(e) if e.status == 404 => {}
         Err(e) => ctx.fail(e),
     }
 }
@@ -56,25 +54,25 @@ pub async fn load(ctx: Ctx) {
 fn remember(ctx: Ctx, sticker: Sticker) {
     let mut stickers = ctx.stickers;
     let mut list = stickers.write();
-    if !list.iter().any(|s| s.id == sticker.id) {
+    if !list.iter().any(|s| s.id == sticker.id || s.media.id == sticker.media.id) {
         list.push(sticker);
     }
 }
 
-/// `POST /api/stickers`: adds this media (an upload of the maker, or a sticker seen in a
-/// conversation) to the library. Reports failures itself.
+/// Adds this media (an upload of the maker, or a sticker seen in a conversation) to the
+/// encrypted sticker library. Reports failures itself.
 pub async fn add(ctx: Ctx, media_id: String) -> Option<Sticker> {
     if ctx.stickers.peek().len() >= limits::STICKERS {
         ctx.notify(format!("Ta bibliothèque est pleine ({} stickers).", limits::STICKERS));
         return None;
     }
-    match api::post::<_, Sticker>(&ctx.token(), "/api/stickers", &NewSticker { media_id }).await {
+    match crate::e2ee::add_sticker(ctx, &media_id).await {
         Ok(sticker) => {
             remember(ctx, sticker.clone());
             Some(sticker)
         }
         Err(e) => {
-            ctx.fail(e);
+            ctx.notify(e);
             None
         }
     }
@@ -454,7 +452,9 @@ pub fn StickerPicker(on_pick: EventHandler<Sticker>, on_close: EventHandler<()>)
                                         rsx! {
                                             button { key: "{sticker.id}", class, title: "Choisir ce sticker", aria_label: "Sticker",
                                                 onclick: move |_| on_pick.call(picked.clone()),
-                                                img { src, alt: "", loading: "lazy", decoding: "async", draggable: "false" }
+                                                if !src.is_empty() {
+                                                    img { src, alt: "", loading: "lazy", decoding: "async", draggable: "false" }
+                                                }
                                             }
                                         }
                                     }
@@ -468,10 +468,24 @@ pub fn StickerPicker(on_pick: EventHandler<Sticker>, on_close: EventHandler<()>)
     }
 }
 
-/// Deletes stickers one by one, keeping `ctx.stickers` in step; returns how many went.
+/// Deletes stickers (encrypted batch + legacy rows), keeping `ctx.stickers` in step.
 async fn delete_all(ctx: Ctx, ids: Vec<i64>) -> usize {
+    let (encrypted, legacy): (Vec<i64>, Vec<i64>) = ids.into_iter().partition(|&id| crate::e2ee::is_event(id));
     let mut done = 0;
-    for id in ids {
+    if !encrypted.is_empty() {
+        match crate::e2ee::remove_stickers(ctx, &encrypted).await {
+            Ok(removed) => {
+                let mut stickers = ctx.stickers;
+                stickers.write().retain(|s| !encrypted.contains(&s.id));
+                done += removed;
+            }
+            Err(e) => {
+                ctx.notify(e);
+                return done;
+            }
+        }
+    }
+    for id in legacy {
         match api::delete(&ctx.token(), &format!("/api/stickers/{id}")).await {
             Ok(()) => {
                 let mut stickers = ctx.stickers;
@@ -666,7 +680,9 @@ pub fn StickerLibrary() -> Element {
                                                 detail.set(Some(pressed.clone()));
                                             }
                                         },
-                                        img { src, alt: "", loading: "lazy", decoding: "async", draggable: "false" }
+                                        if !src.is_empty() {
+                                            img { src, alt: "", loading: "lazy", decoding: "async", draggable: "false" }
+                                        }
                                         if selecting_now {
                                             span { class: "sticker-check",
                                                 if on { Icon { name: "check" } }

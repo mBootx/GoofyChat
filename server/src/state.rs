@@ -31,6 +31,12 @@ pub struct Config {
     pub worker_token: String,
     /// Address of the internal worker API.
     pub worker_bind: String,
+    /// E2EE: apps older than this (`major.minor.patch`) are refused with 426; empty
+    /// accepts every version.
+    pub min_app_version: String,
+    /// Downtify base URL (song downloader writing into the goofysound library), empty
+    /// to disable downloads.
+    pub downtify_url: String,
 }
 
 pub const DEFAULT_PHOTOS_FOLDER: &str = "/backups/photos/{user}";
@@ -60,6 +66,8 @@ impl Config {
             worker_token: var("WORKER_TOKEN", "").trim().to_string(),
             worker_bind: Some(var("WORKER_BIND", "")).filter(|b| !b.trim().is_empty())
                 .unwrap_or_else(|| "0.0.0.0:8081".into()),
+            min_app_version: var("MIN_APP_VERSION", "").trim().to_string(),
+            downtify_url: base("DOWNTIFY_URL"),
         }
     }
 }
@@ -142,6 +150,21 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         ("conversations", "pinned_message_id", "INTEGER"),
         ("conversations", "pinned_by", "INTEGER"),
         ("conversations", "pinned_at", "INTEGER"),
+        // E2EE (docs/plan-e2ee.md)
+        ("sessions", "device_id", "TEXT"),
+        ("conversations", "e2ee_epoch", "INTEGER NOT NULL DEFAULT 0"),
+        ("conversations", "delivery_hash", "TEXT"),
+        ("members", "last_read_event", "INTEGER NOT NULL DEFAULT 0"),
+        // E2EE step 4: sealed with the author's audience key
+        ("users", "sealed_profile", "TEXT NOT NULL DEFAULT ''"),
+        ("users", "guestbook_open", "INTEGER NOT NULL DEFAULT 1"),
+        ("notes", "sealed", "TEXT NOT NULL DEFAULT ''"),
+        ("stories", "sealed", "TEXT NOT NULL DEFAULT ''"),
+        ("profile_guestbook", "sealed", "TEXT NOT NULL DEFAULT ''"),
+        // E2EE step 7: legacy conversation migration lease and completion
+        ("conversations", "legacy_migrated", "INTEGER NOT NULL DEFAULT 0"),
+        ("conversations", "legacy_claimer", "TEXT"),
+        ("conversations", "legacy_claimed_at", "INTEGER"),
     ];
     for (table, column, kind) in COLUMNS {
         let found = sqlx::query("SELECT 1 FROM pragma_table_info(?) WHERE name = ?")
@@ -183,6 +206,11 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
             .execute(&mut *tx)
             .await?;
     }
+    // E2EE step 7: start the 30-day plaintext retention clock on first 0.7.0 startup.
+    sqlx::query("INSERT OR IGNORE INTO meta (key, value) VALUES ('e2ee_cutover_at', ?)")
+        .bind(crate::auth::now_ms().to_string())
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -208,6 +236,14 @@ pub struct PendingCall {
 
 pub const RING_TIMEOUT: Duration = Duration::from_secs(45);
 
+/// A call in a group conversation: who is in it. Members who are not in it yet ring
+/// until they join, refuse, or everyone has left.
+pub struct GroupCall {
+    pub call_id: String,
+    pub video: bool,
+    pub participants: Vec<i64>,
+}
+
 type Sockets = HashMap<i64, Vec<mpsc::Sender<ServerEvent>>>;
 
 #[derive(Clone)]
@@ -217,6 +253,8 @@ pub struct AppState {
     pub sockets: Arc<Mutex<Sockets>>,
     /// Ringing calls, replayed to a device that connects while ringing.
     pub calls: Arc<Mutex<HashMap<String, PendingCall>>>,
+    /// Group calls under way, by conversation.
+    pub group_calls: Arc<Mutex<HashMap<i64, GroupCall>>>,
     hits: Arc<Mutex<HashMap<(String, &'static str), Vec<Instant>>>>,
     /// Bounds the memory used by concurrent password hashing.
     pub hashing: Arc<Semaphore>,
@@ -278,6 +316,7 @@ impl AppState {
             config: Arc::new(config),
             sockets: Default::default(),
             calls: Default::default(),
+            group_calls: Default::default(),
             hits: Default::default(),
             hashing: Arc::new(Semaphore::new(4)),
             uploading: Default::default(),
@@ -298,6 +337,12 @@ impl AppState {
     /// Whether video stories and archive compression are available.
     pub fn has_worker(&self) -> bool {
         !self.config.worker_token.is_empty()
+    }
+
+    /// Whether the E2EE cutover is active (`MIN_APP_VERSION` set): legacy plaintext tables
+    /// become read-only so nothing unencrypted can be written anymore.
+    pub fn e2ee_cutover(&self) -> bool {
+        !self.config.min_app_version.is_empty()
     }
 
     /// Sliding-window rate limit. Returns false once `max` is reached.

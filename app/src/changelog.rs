@@ -3,7 +3,7 @@
 use crate::{js, local_store, ui::Icon};
 use dioxus::prelude::*;
 
-pub const APP_VERSION: &str = "0.6.2";
+pub const APP_VERSION: &str = "0.7.0";
 const SEEN_KEY: &str = "goofychat.changelog_seen";
 
 pub struct Release {
@@ -14,6 +14,18 @@ pub struct Release {
 }
 
 pub const CHANGELOG: &[Release] = &[
+    Release {
+        version: "0.7.0",
+        date: "2026-11-30",
+        title: "Chiffrement intégral de bout en bout",
+        items: &[
+            ("Messages & médias chiffrés", "Tous vos messages, photos, vidéos, messages vocaux, réactions, modifications et épingles sont chiffrés de bout en bout (Olm / Megolm) avec expéditeur scellé : le serveur ne connaît ni le contenu ni qui écrit."),
+            ("Stories, notes, profil & stickers privés", "Vos stories (et archives), notes 24 h, livre d'or, bibliothèque de stickers et la personnalisation de votre profil sont chiffrés pour vos amis uniquement."),
+            ("Appels protégés de bout en bout", "Les offres WebRTC et candidats réseau voyagent désormais chiffrés d'appareil à appareil."),
+            ("Phrase de récupération & appareils", "Protégez vos clés par une phrase de récupération, reliez un nouvel appareil par QR code ou code à 6 mots, et vérifiez les codes de sécurité à 20 chiffres de vos amis dans les Réglages."),
+            ("Migration automatique", "Vos anciens messages, stories et personnalisations sont re-chiffrés automatiquement par l'application puis effacés en clair du serveur."),
+        ],
+    },
     Release {
         version: "0.6.2",
         date: "2026-11-30",

@@ -302,6 +302,7 @@ fn PhotoPicker(id: i64, panel: Signal<Option<Panel>>, replying: Signal<Option<Me
                 let body = ImportPhoto { path: photo.path.clone() };
                 match api::post::<_, Media>(&ctx.token(), "/api/photos/import", &body).await {
                     Ok(media) => {
+                        crate::e2ee::remember_plain(&media);
                         let message = NewMessage {
                             body: String::new(),
                             media_id: Some(media.id),

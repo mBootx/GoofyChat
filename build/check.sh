@@ -3,6 +3,7 @@
 #   sh build/check.sh          server tests + app (wasm) compile check
 #   sh build/check.sh server   server tests only
 #   sh build/check.sh app      app compile check only
+#   sh build/check.sh crypto   crypto crate tests + its wasm compile check
 # Uses the Linux builder image (it has Rust, the wasm target and the desktop libraries).
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -17,6 +18,12 @@ docker run --rm --network host --memory 4g --cpu-shares 256 \
     --entrypoint sh goofychat-builder-linux -c '
 set -e
 status=0
+if [ "$WHAT" = all ] || [ "$WHAT" = crypto ]; then
+    echo "=== crypto: cargo test"
+    (cd /src/crypto && cargo test --quiet 2>&1) || status=1
+    echo "=== crypto: cargo check (wasm32)"
+    (cd /src/crypto && cargo check --quiet --target wasm32-unknown-unknown 2>&1) || status=1
+fi
 if [ "$WHAT" = all ] || [ "$WHAT" = server ]; then
     echo "=== server: cargo test"
     (cd /src/server && cargo test --quiet 2>&1) || status=1

@@ -5,6 +5,7 @@ mod camera;
 mod changelog;
 mod chat;
 mod decor;
+mod e2ee;
 mod fonts;
 mod friends;
 mod home;
@@ -173,6 +174,7 @@ impl Ctx {
         js::disconnect();
         js::logout_native();
         js::clear_session();
+        e2ee::reset();
         self.session.set(None);
         self.screen.set(Screen::Home);
         self.conversations.set(vec![]);
@@ -194,7 +196,28 @@ impl Ctx {
 
     pub async fn refresh(mut self) {
         match api::get::<Vec<Conversation>>(&self.token(), "/api/conversations").await {
-            Ok(list) => {
+            Ok(mut list) => {
+                // Encrypted events: unread counts, read marks and previews.
+                e2ee::decorate(self, &mut list).await;
+                let me = self.my_id();
+                let titles: std::collections::HashMap<String, String> = list
+                    .iter()
+                    .map(|c| {
+                        let title = if c.is_group || !c.name.is_empty() {
+                            c.name.clone()
+                        } else {
+                            c.members
+                                .iter()
+                                .find(|u| u.id != me)
+                                .map(|u| u.display_name.clone())
+                                .unwrap_or_default()
+                        };
+                        (c.id.to_string(), title)
+                    })
+                    .collect();
+                if let Ok(json) = serde_json::to_string(&titles) {
+                    js::cache_conversations(&json);
+                }
                 let open = self.screen.peek().clone();
                 // The open conversation may be gone: left, or its other member deleted.
                 let gone = matches!(open, Screen::Chat(id) if !list.iter().any(|c| c.id == id));
@@ -335,14 +358,13 @@ impl Ctx {
         self.online.read().contains(&id)
     }
 
-    pub async fn load(mut self, id: i64) {
-        let path = format!("/api/conversations/{id}/messages");
-        match api::get::<Vec<Message>>(&self.token(), &path).await {
-            Ok(list) => {
+    pub async fn load(self, id: i64) {
+        // Old plaintext messages and encrypted events, merged (see `e2ee::open`).
+        match e2ee::open(self, id).await {
+            Ok(()) => {
                 if *self.screen.peek() != Screen::Chat(id) {
                     return;
                 }
-                self.messages.set(list);
                 js::scroll_bottom("messages");
                 if js::is_active() {
                     self.read(id).await;
@@ -356,57 +378,35 @@ impl Ctx {
 
     /// Refreshes the open conversation's latest page in place (members or profiles
     /// changed, a pin): keeps older pages already loaded and the scroll position.
-    pub async fn reload_latest(mut self, id: i64) {
-        let path = format!("/api/conversations/{id}/messages");
-        match api::get::<Vec<Message>>(&self.token(), &path).await {
-            Ok(list) => {
-                if *self.screen.peek() != Screen::Chat(id) {
-                    return;
-                }
-                let mut current = self.messages.write();
-                for message in list {
-                    match current.iter_mut().find(|m| m.id == message.id) {
-                        Some(old) => *old = message,
-                        None => current.push(message),
-                    }
-                }
-                current.sort_by_key(|m| m.id);
-            }
-            Err(e) => self.fail(e),
+    pub async fn reload_latest(self, id: i64) {
+        if let Err(e) = e2ee::reload_latest(self, id).await {
+            self.fail(e);
         }
     }
 
     async fn read(self, id: i64) {
         let _ = api::post_empty(&self.token(), &format!("/api/conversations/{id}/read")).await;
+        e2ee::mark_read(self, id).await;
         self.refresh().await;
     }
 
-    /// Adds a message to the open conversation, ignoring duplicates.
-    pub fn push_message(mut self, message: Message) {
+    /// Adds an old-style (plaintext) message to the open conversation, ignoring duplicates.
+    pub fn push_message(self, message: Message) {
         if *self.screen.peek() != Screen::Chat(message.conversation_id)
             || self.messages.peek().iter().any(|m| m.id == message.id)
         {
             return;
         }
-        self.messages.write().push(message);
+        e2ee::legacy_message(self, message);
         js::scroll_bottom("messages");
     }
 
-    /// Applies a reaction or a deletion to the open conversation.
-    pub fn update_message(mut self, updated: Message) {
+    /// Applies a reaction or a deletion to an old-style message of the open conversation.
+    pub fn update_message(self, updated: Message) {
         if *self.screen.peek() != Screen::Chat(updated.conversation_id) {
             return;
         }
-        for message in self.messages.write().iter_mut() {
-            if message.id == updated.id {
-                *message = updated.clone();
-            } else if updated.deleted {
-                if let Some(quote) = message.reply.as_mut().filter(|q| q.id == updated.id) {
-                    quote.deleted = true;
-                    quote.body.clear();
-                }
-            }
-        }
+        e2ee::legacy_message(self, updated);
     }
 
     fn typing_from(mut self, user_id: i64) {
@@ -506,6 +506,29 @@ impl Ctx {
             ServerEvent::Note { entry } => notes::on_note(self, entry),
             ServerEvent::NoteGone { user_id } => notes::on_note_gone(self, user_id),
             ServerEvent::Stickers => stickers::load(self).await,
+            // E2EE (docs/plan-e2ee.md).
+            ServerEvent::Event { event } => e2ee::on_event(self, event).await,
+            ServerEvent::EventDeleted { conversation_id, id } => e2ee::on_deleted(self, conversation_id, id).await,
+            ServerEvent::EventsRead { conversation_id, mark } => {
+                let mark = e2ee::event_read_mark(&mark);
+                if let Some(c) = self.conversations.write().iter_mut().find(|c| c.id == conversation_id) {
+                    c.reads.retain(|r| r.user_id != mark.user_id);
+                    c.reads.push(mark);
+                }
+            }
+            ServerEvent::ToDevice => e2ee::sync(self).await,
+            ServerEvent::Devices { user_id } => {
+                e2ee::forget_devices(user_id);
+                // A friend's (or own) new device needs the audience keys.
+                e2ee::share_audience(self);
+            }
+            ServerEvent::Rotate { .. } => self.refresh().await,
+            ServerEvent::DeviceLink => e2ee::on_device_link(),
+            ServerEvent::Outdated => {
+                let msg = "Cette version de Goofy Chat est trop ancienne : installez la mise à jour.";
+                *api::OUTDATED.write() = Some(msg.into());
+                self.notify(msg);
+            }
             // Anything a newer server adds.
             #[allow(unreachable_patterns)]
             _ => {}
@@ -561,6 +584,8 @@ fn App() -> Element {
     use_hook(move || {
         palette::apply_current();
         ringtone::install_bridge();
+        // window.GoofyCrypto.upload, used by the chat's JS uploads.
+        e2ee::install_uploads(ctx);
         spawn(async move {
             fonts::init_app_font().await;
             let v = changelog::current_version().await;
@@ -658,7 +683,10 @@ fn App() -> Element {
     let identity = use_memo(move || ctx.session.read().as_ref().map(|s| (s.token.clone(), s.user.id)));
     use_effect(move || {
         let Some((token, user_id)) = identity() else { return };
+        // This device's keys first: the app waits behind `e2ee::Setup` until they are ready.
+        spawn_forever(e2ee::start(ctx));
         let (callback, mut events) = channel();
+        js::set_app_version(changelog::APP_VERSION);
         js::connect(api::SERVER, &token, user_id as f64, &callback);
         spawn_forever(async move {
             while let Some(json) = events.next().await {
@@ -671,6 +699,8 @@ fn App() -> Element {
     });
 
     let signed_in = ctx.session.read().is_some();
+    let keys_ready = *e2ee::STATUS.read() == e2ee::Status::Ready;
+    let outdated = api::OUTDATED.read().clone();
     let screen = ctx.screen.read().clone();
     let toast = ctx.toast.read().clone();
     let wide = *ctx.wide.read();
@@ -679,8 +709,12 @@ fn App() -> Element {
     let side_open = *ctx.side_open.read();
     rsx! {
         div { class: if wide { "app wide" } else { "app" },
-            if !signed_in {
+            if let Some(reason) = outdated {
+                OutdatedScreen { reason }
+            } else if !signed_in {
                 screens::Auth {}
+            } else if !keys_ready {
+                e2ee::Setup {}
             } else if wide {
                 // Three panes: navigation, main (with desktop call stage), then profile / members / activity.
                 div { class: "split",
@@ -696,7 +730,7 @@ fn App() -> Element {
             } else {
                 {show_screen(screen, false)}
             }
-            if signed_in {
+            if signed_in && keys_ready {
                 if let Some(overlay) = overlay {
                     div { class: "overlay",
                         match overlay {
@@ -788,6 +822,79 @@ fn UpdateBanner(update: Update) -> Element {
             }
             button { class: "primary", disabled: busy(), onclick: install,
                 if busy() { "Installation…" } else { "Installer" }
+            }
+        }
+    }
+}
+
+/// Blocking screen shown when the server requires a newer app (`MIN_APP_VERSION`, HTTP 426).
+#[component]
+fn OutdatedScreen(reason: String) -> Element {
+    let mut ctx = use_context::<Ctx>();
+    let mut native = use_signal(|| false);
+    let mut checking = use_signal(|| false);
+    let mut status_msg = use_signal(String::new);
+    use_hook(move || {
+        spawn(async move {
+            let v = js::app_version().await.as_string().unwrap_or_default();
+            native.set(!v.is_empty());
+        });
+    });
+
+    let update_now = move |_| {
+        if checking() {
+            return;
+        }
+        checking.set(true);
+        status_msg.set(String::new());
+        spawn(async move {
+            #[derive(Deserialize)]
+            struct Found {
+                status: String,
+                #[serde(default)]
+                version: String,
+                #[serde(default)]
+                url: String,
+            }
+            let raw = js::check_update_now().await.as_string().unwrap_or_default();
+            checking.set(false);
+            match serde_json::from_str::<Found>(&raw).ok() {
+                Some(r) if r.status == "update" && !r.url.is_empty() => {
+                    ctx.update.set(Some(Update { version: r.version, url: r.url }));
+                }
+                Some(r) if r.status == "downloading" || r.status == "update" => {
+                    status_msg.set("Téléchargement de la mise à jour en cours…".into());
+                }
+                _ => {
+                    status_msg.set("Aucune mise à jour trouvée automatiquement : téléchargez la dernière version depuis GitHub.".into());
+                }
+            }
+        });
+    };
+
+    rsx! {
+        div { class: "screen auth",
+            div { class: "logo", ui::Icon { name: "download" } }
+            h1 { "Mise à jour requise" }
+            p { "{reason}" }
+            p { class: "hint",
+                "Goofy Chat utilise désormais le chiffrement intégral de bout en bout. Mettez l'application à jour pour accéder à vos messages."
+            }
+            if !status_msg().is_empty() {
+                div { class: "hint", "{status_msg}" }
+            }
+            if native() {
+                button { class: "primary", disabled: checking(), onclick: update_now,
+                    if checking() { "Recherche…" } else { "Rechercher et installer la mise à jour" }
+                }
+            } else {
+                button {
+                    class: "primary",
+                    onclick: move |_| {
+                        let _ = js_sys::eval("location.reload()");
+                    },
+                    "Recharger l'application"
+                }
             }
         }
     }

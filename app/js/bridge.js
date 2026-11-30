@@ -11,6 +11,9 @@ let retry = null;
 let lastSeen = 0;
 
 const KEY = "goofychat.session";
+// App version (x-app-version): the server refuses apps older than its minimum.
+let versionHeader = "";
+export function setAppVersion(version) { versionHeader = version; }
 
 // ---- platform ----
 // Android injects GoofyNative; the desktop shell is Tauri without it; a plain
@@ -42,15 +45,23 @@ function open() {
   const ws = new WebSocket(server.replace(/^http/, "ws") + "/api/ws");
   socket = ws;
   lastSeen = Date.now();
-  ws.onopen = () => ws.send(JSON.stringify({ type: "auth", token }));
+  ws.onopen = () => ws.send(JSON.stringify({ type: "auth", token, version: versionHeader }));
   ws.onmessage = (e) => {
     lastSeen = Date.now();
     const event = JSON.parse(e.data);
-    if (event.type === "call") onSignal(event.from, event.signal);
-    else if (event.type !== "pong") {
+    if (event.type === "call") {
+      // SDP offers/answers, ICE candidates and screen ids only arrive encrypted over Olm.
+      if (["invite", "accept", "reject", "hangup"].includes(event.signal?.action)) {
+        onSignal(event.from, event.signal);
+      }
+    } else if (event.type !== "pong") {
       if (event.type === "ready") {
         outbox.splice(0).forEach(send);
         sendActive();
+      } else if (event.type === "outdated") {
+        token = "";
+        clearInterval(heartbeat);
+        clearTimeout(retry);
       }
       emit(e.data);
     }
@@ -88,6 +99,7 @@ export function disconnect() {
 }
 
 export function logoutNative() { window.GoofyNative?.stop(); }
+export function cacheConversations(json) { window.GoofyNative?.setConversations?.(json); }
 
 export function sendTyping(conversation) {
   send({ type: "typing", conversation_id: conversation });
@@ -269,19 +281,11 @@ document.addEventListener("visibilitychange", () => ringer(call?.state === "inco
 
 // ---- uploads ----
 
+// Conversation files are encrypted by the app before they leave (e2ee/files.rs installs
+// window.GoofyCrypto); resolves to the media id to send.
 async function upload(blob, name) {
-  const form = new FormData();
-  form.append("file", blob, name);
-  const res = await fetch(server + "/api/media", {
-    method: "POST",
-    headers: { Authorization: "Bearer " + token },
-    body: form,
-  });
-  if (!res.ok) {
-    const body = await res.json().catch(() => null);
-    throw body?.error || (res.status === 413 ? "Fichier trop volumineux." : "Échec de l'envoi.");
-  }
-  return (await res.json()).id;
+  if (!window.GoofyCrypto) throw "Le chiffrement n'est pas encore prêt.";
+  return window.GoofyCrypto.upload(blob, name);
 }
 
 // Shared helpers for the other JS modules (they never import each other):
@@ -291,6 +295,7 @@ function uploadBlob(blob, name, onProgress) {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", server + "/api/media");
     xhr.setRequestHeader("Authorization", "Bearer " + token);
+    xhr.setRequestHeader("x-app-version", versionHeader);
     if (onProgress && xhr.upload) {
       xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
     }
@@ -496,6 +501,11 @@ export function syncCallMedia() {
     }
   };
   bind("local-video", call.local, true);
+  if (call.group) {
+    for (const p of call.peers.values()) bind("remote-video-" + p.id, p.stream, false);
+    if (call.since) updateCallTimer(call.since);
+    return;
+  }
   bind("remote-video", call.remoteMedia, false);
   bind("local-screen", call.screenStream, true);
   const rScreen = call.screenRemote && call.remoteScreenStreamId
@@ -526,9 +536,12 @@ function publish(message = "") {
   callTimer();
   if (call) window.dispatchEvent(new Event("goofy-call")); // pauses voice messages
   if (call) requestAnimationFrame(() => syncCallMedia());
-  const shareable = canShareScreen();
+  const shareable = canShareScreen() && !call?.group;
   report(JSON.stringify(call
     ? {
+        group: !!call.group,
+        conversation: call.conversation || 0,
+        participants: call.group ? groupParticipants(call) : [],
         state: call.state,
         video: call.video,
         peer: call.peer,
@@ -660,11 +673,26 @@ function stopSpeaking(current) {
   }
 }
 
-function signal(action, payload = null, target = call) {
-  send({
-    type: "call",
-    signal: { call_id: target.id, conversation_id: target.conversation, action, video: target.video, payload },
+const OLM_CALL_ACTIONS = new Set(["offer", "answer", "ice", "screen"]);
+
+function sendEncryptedCall(peerId, sig, owner) {
+  if (!window.GoofyCrypto?.sendCall) {
+    if (call === owner) stop("error", "Le chiffrement n'est pas encore prêt.");
+    return;
+  }
+  window.GoofyCrypto.sendCall(peerId, JSON.stringify(sig)).catch((e) => {
+    console.error("[appel] envoi chiffré impossible :", e);
+    if (call === owner) stop("error", typeof e === "string" ? e : "Erreur de chiffrement de l'appel.");
   });
+}
+
+function signal(action, payload = null, target = call) {
+  const sig = { call_id: target.id, conversation_id: target.conversation, action, video: target.video, payload };
+  if (OLM_CALL_ACTIONS.has(action)) {
+    sendEncryptedCall(target.peerId || 0, sig, target);
+  } else {
+    send({ type: "call", signal: sig });
+  }
 }
 
 // Every way a call ends says why: `message` is shown to the user.
@@ -676,6 +704,7 @@ function end(message) {
   stopSpeaking(ending);
   ending.screenStream?.getTracks().forEach((t) => t.stop());
   ending.pc?.close();
+  for (const p of ending.peers?.values() || []) closePeer(ending, p, false);
   ending.local?.getTracks().forEach((t) => t.stop());
   for (const id of ["local-video", "remote-video", "local-screen", "remote-screen"]) {
     const el = document.getElementById(id);
@@ -742,7 +771,7 @@ function attachRemoteScreen(current, stream) {
 async function createPeer(current) {
   let iceServers = [];
   try {
-    const res = await fetch(server + "/api/ice", { headers: { Authorization: "Bearer " + token } });
+    const res = await fetch(server + "/api/ice", { headers: { Authorization: "Bearer " + token, "x-app-version": versionHeader } });
     const list = await res.json().catch(() => null);
     if (!res.ok || !Array.isArray(list)) throw list?.error || "HTTP " + res.status;
     iceServers = list.map((s) => ({
@@ -957,6 +986,11 @@ export async function acceptCall() {
     signal("reject", { reason: "media" });
     return end("Accès au micro ou à la caméra refusé.");
   }
+  if (current.group) {
+    // The participants already in the call each send an offer.
+    signal("accept");
+    return expire(current, 30);
+  }
   try {
     if (!(await createPeer(current))) return;
   } catch (e) {
@@ -1071,8 +1105,17 @@ function onSignal(from, s) {
   });
 }
 
+export function deliverCallSignal(fromJson, signalJson) {
+  try {
+    onSignal(JSON.parse(fromJson), JSON.parse(signalJson));
+  } catch (e) {
+    console.error("[appel] signal chiffré illisible :", e);
+  }
+}
+
 async function handleSignal(from, s) {
   if (s.action !== "ice") trace("signal reçu :", s.action, from.id === myId ? "(mon autre appareil)" : "");
+  if (s.group) return handleGroupSignal(from, s);
   // Echo of an answer given on another of this user's devices.
   if (from.id === myId) {
     if (call?.id === s.call_id && call.state === "incoming") {
@@ -1173,4 +1216,338 @@ async function handleSignal(from, s) {
     case "ice":
       return addCandidate(current, s.payload);
   }
+}
+
+// ---- group calls ----
+//
+// A mesh: one RTCPeerConnection per other participant. Whoever was in the call first
+// sends the offer to a newcomer (the server forwards the newcomer's "accept" to them),
+// so two offers never cross; later renegotiations use the same perfect-negotiation rule
+// as one-to-one calls. Offers, answers and candidates name their one recipient in `to`.
+
+// `title`: the group's name.
+export async function startGroupCall(conversation, title, video) {
+  if (call) return;
+  const current = {
+    id: crypto.randomUUID(), conversation, peer: title, title, video, state: "calling", queued: [],
+    group: true, peers: new Map(), avatar: null, peerId: 0,
+  };
+  call = current;
+  publish();
+  try {
+    if (!(await getMedia(current))) return;
+  } catch (e) {
+    console.warn("[appel] micro ou caméra :", e);
+    if (call !== current) return;
+    return end("Accès au micro ou à la caméra refusé.");
+  }
+  signal("invite");
+  expire(current, 45);
+}
+
+function groupParticipants(current) {
+  return [...current.peers.values()].map((p) => ({
+    id: p.id,
+    name: p.name,
+    avatar: p.avatar || null,
+    speaking: !!p.speaking,
+    camera: !!p.camera,
+    connected: p.state === "connected",
+  }));
+}
+
+function groupSignal(current, action, to, payload = null) {
+  const sig = { call_id: current.id, conversation_id: current.conversation, action, video: current.video, payload, to, group: true };
+  if (OLM_CALL_ACTIONS.has(action)) {
+    sendEncryptedCall(to || 0, sig, current);
+  } else {
+    send({ type: "call", signal: sig });
+  }
+}
+
+async function iceServersFor(current) {
+  if (current.iceServers) return current.iceServers;
+  let list = [];
+  try {
+    const res = await fetch(server + "/api/ice", { headers: { Authorization: "Bearer " + token, "x-app-version": versionHeader } });
+    const body = await res.json().catch(() => null);
+    if (!res.ok || !Array.isArray(body)) throw body?.error || "HTTP " + res.status;
+    list = body.map((s) => ({ urls: s.urls, username: s.username || undefined, credential: s.credential || undefined }));
+  } catch (e) {
+    console.warn("[appel] serveurs STUN/TURN indisponibles :", e);
+  }
+  current.iceServers = list;
+  return list;
+}
+
+// The connection with one participant. `offerer`: this side sends the first offer.
+async function groupPeer(current, user, offerer) {
+  const known = current.peers.get(user.id);
+  if (known) return known;
+  const peer = {
+    id: user.id, name: user.display_name, avatar: user.avatar || null, offerer, queued: [],
+    stream: new MediaStream(), state: "connecting", restarts: 0,
+  };
+  current.peers.set(user.id, peer);
+  const iceServers = await iceServersFor(current);
+  if (call !== current || current.peers.get(user.id) !== peer) return null;
+  const pc = new RTCPeerConnection({ iceServers });
+  peer.pc = pc;
+  current.local?.getTracks().forEach((t) => pc.addTrack(t, current.local));
+  pc.onicecandidate = (e) => {
+    if (call === current && e.candidate) groupSignal(current, "ice", peer.id, e.candidate.toJSON());
+  };
+  pc.onnegotiationneeded = async () => {
+    if (call !== current || !peer.ready) return;
+    try {
+      peer.makingOffer = true;
+      await pc.setLocalDescription();
+      if (call === current) groupSignal(current, "offer", peer.id, pc.localDescription.toJSON());
+    } catch (e) {
+      console.warn("[appel] renégociation :", e);
+    } finally {
+      peer.makingOffer = false;
+    }
+  };
+  pc.ontrack = (e) => {
+    if (call !== current) return;
+    const track = e.track;
+    for (const old of peer.stream.getTracks()) {
+      if (old.kind === track.kind && old.id !== track.id) peer.stream.removeTrack(old);
+    }
+    peer.stream.addTrack(track);
+    if (track.kind === "video") {
+      const camera = () => {
+        const on = track.readyState === "live" && !track.muted;
+        if (on !== !!peer.camera && call === current) {
+          peer.camera = on;
+          publish();
+        }
+      };
+      track.onmute = camera;
+      track.onunmute = camera;
+      track.onended = camera;
+      camera();
+    }
+    publish();
+  };
+  pc.onconnectionstatechange = () => {
+    if (call !== current || current.peers.get(peer.id) !== peer) return;
+    trace("connexion avec", peer.name, ":", pc.connectionState);
+    switch (pc.connectionState) {
+      case "connected":
+        clearTimeout(peer.timer);
+        peer.ready = true;
+        peer.state = "connected";
+        if (current.state !== "connected") {
+          clearTimeout(current.timer);
+          current.state = "connected";
+          startGroupSpeaking(current);
+          try { window.GoofyNative?.call(true, current.video); } catch {}
+        }
+        publish();
+        break;
+      case "disconnected":
+      case "failed":
+        peer.state = "connecting";
+        publish();
+        // The offerer restarts ICE; the participant is dropped if nothing comes back.
+        if (peer.offerer && peer.restarts < 2 && pc.signalingState === "stable") {
+          peer.restarts += 1;
+          peer.makingOffer = true;
+          pc.createOffer({ iceRestart: true })
+            .then((offer) => pc.setLocalDescription(offer))
+            .then(() => { if (call === current) groupSignal(current, "offer", peer.id, pc.localDescription.toJSON()); })
+            .catch((e) => console.warn("[appel] redémarrage ICE impossible :", e))
+            .finally(() => { peer.makingOffer = false; });
+        }
+        clearTimeout(peer.timer);
+        peer.timer = setTimeout(() => {
+          if (call === current && pc.connectionState !== "connected") closePeer(current, peer, true);
+        }, 15000);
+        break;
+    }
+  };
+  return peer;
+}
+
+// `alone`: end the call when nobody else is left in it.
+function closePeer(current, peer, alone) {
+  clearTimeout(peer.timer);
+  try { peer.pc?.close(); } catch {}
+  peer.stream?.getTracks().forEach((t) => t.stop());
+  const el = document.getElementById("remote-video-" + peer.id);
+  if (el) el.srcObject = null;
+  if (current.peers.get(peer.id) === peer) current.peers.delete(peer.id);
+  if (!alone || call !== current) return;
+  if (current.peers.size === 0 && current.since) return stop("", "Tout le monde a raccroché.");
+  publish();
+}
+
+async function groupCandidate(peer, candidate) {
+  if (peer.ignoreOffer) return;
+  if (!peer.pc?.remoteDescription) return peer.queued.push(candidate);
+  try { await peer.pc.addIceCandidate(candidate); } catch (e) { console.warn("[appel] candidat ignoré :", e); }
+}
+
+const GROUP_REASONS = {
+  ended: "L'appel de groupe est terminé.",
+  full: "L'appel de groupe est complet (8 personnes au plus).",
+};
+
+async function handleGroupSignal(from, s) {
+  const current = call;
+  // From this user's other devices, or from the server about this user.
+  if (from.id === myId) {
+    if (!current || current.conversation !== s.conversation_id) return;
+    if (s.action === "invite" && s.payload?.ongoing) {
+      // A call was already under way: join it instead.
+      if (current.group && current.state === "calling" && current.peers.size === 0 && current.id !== s.call_id) {
+        trace("appel de groupe déjà en cours, on le rejoint");
+        current.id = s.call_id;
+        current.video = current.video || !!s.video;
+        current.state = "connecting";
+        publish();
+        signal("accept");
+        expire(current, 30);
+      }
+      return;
+    }
+    if (current.id !== s.call_id) return;
+    if (current.state === "incoming" && (s.action === "accept" || s.action === "reject")) {
+      return end(s.action === "accept" ? "Appel pris sur un autre appareil." : "Appel refusé sur un autre appareil.");
+    }
+    const why = GROUP_REASONS[s.payload?.reason];
+    if (why && current.state !== "incoming") return end(why);
+    return;
+  }
+  if (s.action === "invite") {
+    if (current) return; // already in a call: keep it
+    call = {
+      id: s.call_id, conversation: s.conversation_id, video: s.video, peer: from.display_name, title: "",
+      state: "incoming", queued: [], group: true, peers: new Map(), avatar: from.avatar || null, peerId: from.id,
+    };
+    expire(call, 45);
+    notifyDesktop(from.display_name, s.video ? "Appel vidéo de groupe" : "Appel de groupe", true);
+    return publish();
+  }
+  if (!current || current.id !== s.call_id || !current.group) return;
+  if (s.action === "hangup") {
+    // Ringing: the call ended before it was answered.
+    if (current.state === "incoming") return end("Appel manqué.");
+    const peer = current.peers.get(from.id);
+    if (peer) closePeer(current, peer, true);
+    return;
+  }
+  if (current.state === "incoming" || !current.local) return;
+  switch (s.action) {
+    case "accept": {
+      // Someone joined: this side offers.
+      const peer = await groupPeer(current, from, true);
+      if (!peer?.pc || call !== current) return;
+      if (current.state === "calling") {
+        current.state = "connecting";
+        expire(current, 30);
+      }
+      publish();
+      peer.makingOffer = true;
+      try {
+        await peer.pc.setLocalDescription(await peer.pc.createOffer());
+        groupSignal(current, "offer", peer.id, peer.pc.localDescription.toJSON());
+      } finally {
+        peer.makingOffer = false;
+      }
+      return;
+    }
+    case "offer": {
+      const peer = await groupPeer(current, from, false);
+      if (!peer?.pc || call !== current) return;
+      const pc = peer.pc;
+      const collision = peer.makingOffer || pc.signalingState !== "stable";
+      peer.ignoreOffer = peer.offerer && collision;
+      if (peer.ignoreOffer) return;
+      if (collision) await pc.setLocalDescription({ type: "rollback" });
+      await pc.setRemoteDescription(s.payload);
+      for (const c of peer.queued.splice(0)) await groupCandidate(peer, c);
+      await pc.setLocalDescription(await pc.createAnswer());
+      groupSignal(current, "answer", peer.id, pc.localDescription.toJSON());
+      peer.ready = true;
+      publish();
+      return;
+    }
+    case "answer": {
+      const peer = current.peers.get(from.id);
+      if (!peer?.pc || peer.pc.signalingState !== "have-local-offer") return;
+      await peer.pc.setRemoteDescription(s.payload);
+      for (const c of peer.queued.splice(0)) await groupCandidate(peer, c);
+      peer.ready = true;
+      return;
+    }
+    case "ice": {
+      const peer = current.peers.get(from.id);
+      if (peer) return groupCandidate(peer, s.payload);
+      return;
+    }
+  }
+}
+
+// Speaking rings for everyone in a group call (same rule as one-to-one calls).
+function startGroupSpeaking(current) {
+  stopSpeaking(current);
+  let audioCtx;
+  try { audioCtx = new AudioContext(); } catch { return; }
+  const probes = new Map(); // key -> { analyser, data, holdUntil, src, track }
+  const probe = (key, track) => {
+    const known = probes.get(key);
+    if (known?.track === track) return known;
+    try { known?.src.disconnect(); } catch {}
+    probes.delete(key);
+    if (!track) return null;
+    try {
+      const analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 512;
+      const src = audioCtx.createMediaStreamSource(new MediaStream([track]));
+      src.connect(analyser);
+      const p = { analyser, data: new Uint8Array(analyser.fftSize), holdUntil: 0, src, track };
+      probes.set(key, p);
+      return p;
+    } catch {
+      return null;
+    }
+  };
+  const loud = (p, now) => {
+    if (!p) return false;
+    p.analyser.getByteTimeDomainData(p.data);
+    let sum = 0;
+    for (const v of p.data) sum += ((v - 128) / 128) ** 2;
+    if (Math.sqrt(sum / p.data.length) >= 0.04) p.holdUntil = now + 300;
+    return now < p.holdUntil;
+  };
+  const timer = setInterval(() => {
+    if (call !== current) return current.meterStop?.();
+    if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+    const now = Date.now();
+    let changed = false;
+    const me = !current.muted && loud(probe("me", current.local?.getAudioTracks()[0]), now);
+    if (me !== !!current.speakingLocal) {
+      current.speakingLocal = me;
+      changed = true;
+    }
+    for (const p of current.peers.values()) {
+      const on = loud(probe(p.id, p.stream.getAudioTracks()[0]), now);
+      if (on !== !!p.speaking) {
+        p.speaking = on;
+        changed = true;
+      }
+    }
+    for (const key of probes.keys()) {
+      if (key !== "me" && !current.peers.has(key)) probe(key, null);
+    }
+    if (changed) publish();
+  }, 80);
+  current.meterStop = () => {
+    clearInterval(timer);
+    for (const p of probes.values()) { try { p.src.disconnect(); } catch {} }
+    audioCtx.close().catch(() => {});
+  };
 }

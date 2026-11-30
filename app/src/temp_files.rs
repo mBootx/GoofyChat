@@ -100,6 +100,7 @@ pub async fn upload_large_file(
         let url = format!("{}/api/temp-files/{}/chunk?offset={offset}", api::SERVER, init.id);
         let resp = Request::post(&url)
             .header("Authorization", &format!("Bearer {token}"))
+            .header(proto::e2ee::VERSION_HEADER, crate::changelog::APP_VERSION)
             .header("Content-Type", "application/octet-stream")
             .body(JsValue::from(bytes))
             .map_err(|_| "Requête fragment invalide.".to_string())?

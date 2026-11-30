@@ -6,9 +6,9 @@ use gloo_net::http::Request;
 use js_sys::{Array, Uint8Array};
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, collections::HashSet};
-use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{Blob, BlobPropertyBag, FontFace, FormData, Url};
+use web_sys::{Blob, BlobPropertyBag, FontFace, Url};
 
 const APP_FONT_KEY: &str = "app_custom_font";
 const APP_FONT_META_KEY: &str = "goofychat.app_font_meta";
@@ -147,20 +147,16 @@ pub fn ensure_profile_font(media_id: &str) {
     }
     let id = media_id.to_string();
     wasm_bindgen_futures::spawn_local(async move {
-        let url = api::media_url(&id);
-        let Ok(resp) = Request::get(&url).send().await else {
-            LOADED_PROFILES.with(|set| {
-                set.borrow_mut().remove(&id);
-            });
-            return;
+        let bytes = if id.starts_with("e:") {
+            // Encrypted font of a sealed profile.
+            crate::e2ee::plain_bytes(&id).await
+        } else {
+            match Request::get(&api::media_url(&id)).send().await {
+                Ok(resp) if resp.ok() => resp.binary().await.ok(),
+                _ => None,
+            }
         };
-        if !resp.ok() {
-            LOADED_PROFILES.with(|set| {
-                set.borrow_mut().remove(&id);
-            });
-            return;
-        }
-        let Ok(bytes) = resp.binary().await else {
+        let Some(bytes) = bytes else {
             LOADED_PROFILES.with(|set| {
                 set.borrow_mut().remove(&id);
             });
@@ -173,36 +169,4 @@ pub fn ensure_profile_font(media_id: &str) {
             });
         }
     });
-}
-
-/// Uploads a `web_sys::File` via multipart FormData in pure Rust (used for `.ttf` profile
-/// fonts and `.mp3` profile anthems).
-pub async fn upload_file_multipart(
-    token: &str,
-    path: &str,
-    file: &web_sys::File,
-) -> Result<proto::Media, String> {
-    let form = FormData::new().map_err(|_| "FormData indisponible.".to_string())?;
-    form.append_with_blob_and_filename("file", file, &file.name())
-        .map_err(|_| "Ajout du fichier impossible.".to_string())?;
-    let url = format!("{}{}", api::SERVER, path);
-    let resp = Request::post(&url)
-        .header("Authorization", &format!("Bearer {token}"))
-        .body(JsValue::from(form))
-        .map_err(|_| "Requête invalide.".to_string())?
-        .send()
-        .await
-        .map_err(|_| "Serveur injoignable.".to_string())?;
-    if resp.ok() {
-        resp.json::<proto::Media>()
-            .await
-            .map_err(|_| "Réponse serveur invalide.".to_string())
-    } else {
-        let msg = resp
-            .json::<proto::ApiError>()
-            .await
-            .map(|e| e.error)
-            .unwrap_or_else(|_| format!("Erreur {}", resp.status()));
-        Err(msg)
-    }
 }

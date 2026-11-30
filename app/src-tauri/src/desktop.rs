@@ -232,14 +232,106 @@ fn app_version(app: AppHandle) -> String {
 
 #[tauri::command]
 fn autostart_enabled(app: AppHandle) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Some(id) = flatpak::app_id() {
+        return flatpak::autostart_enabled(&id);
+    }
     app.autolaunch().is_enabled().unwrap_or(false)
 }
 
+/// Async so that waiting for the Flatpak portal (it may ask the user) never blocks the window.
 #[tauri::command]
-fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
+async fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if flatpak::app_id().is_some() {
+        return tauri::async_runtime::spawn_blocking(move || flatpak::request_autostart(enabled))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     let launcher = app.autolaunch();
     let result = if enabled { launcher.enable() } else { launcher.disable() };
     result.map_err(|e| format!("Réglage impossible : {e}"))
+}
+
+/// Start with the session from inside a Flatpak. The sandbox cannot write the host's
+/// ~/.config/autostart, so the Background portal writes it for us; the build gives
+/// read-only access to that folder (`--filesystem=xdg-config/autostart:ro`) to show
+/// the current state.
+#[cfg(target_os = "linux")]
+mod flatpak {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    use zbus::blocking::{Connection, MessageIterator};
+    use zbus::zvariant::{OwnedValue, Value};
+    use zbus::MatchRule;
+
+    const DESKTOP: &str = "org.freedesktop.portal.Desktop";
+
+    /// The Flatpak app id, when running inside one.
+    pub fn app_id() -> Option<String> {
+        if !std::path::Path::new("/.flatpak-info").exists() {
+            return None;
+        }
+        std::env::var("FLATPAK_ID").ok().filter(|id| !id.is_empty())
+    }
+
+    /// The host's autostart entry, written by the portal (the sandbox's own
+    /// XDG_CONFIG_HOME points elsewhere, so this uses the host path).
+    fn entry(id: &str) -> Option<PathBuf> {
+        let home = std::env::var_os("HOME")?;
+        Some(PathBuf::from(home).join(".config/autostart").join(format!("{id}.desktop")))
+    }
+
+    pub fn autostart_enabled(id: &str) -> bool {
+        entry(id).is_some_and(|path| path.exists())
+    }
+
+    pub fn request_autostart(enable: bool) -> Result<(), String> {
+        let fail = |e: zbus::Error| format!("Réglage impossible : {e}");
+        let conn = Connection::session().map_err(fail)?;
+        // The portal answers on a Request object whose path is known in advance:
+        // listen there before asking, so the answer cannot be missed.
+        let sender = conn.unique_name().ok_or("Réglage impossible : pas de nom D-Bus.")?;
+        let sender = sender.as_str().trim_start_matches(':').replace('.', "_");
+        let token = format!("goofychat_autostart_{}", std::process::id());
+        let path = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
+        let rule = MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .interface("org.freedesktop.portal.Request")
+            .and_then(|b| b.member("Response"))
+            .and_then(|b| b.path(path.as_str()))
+            .map_err(fail)?
+            .build();
+        let mut answers = MessageIterator::for_match_rule(rule, &conn, Some(1)).map_err(fail)?;
+
+        let mut options: HashMap<&str, Value> = HashMap::new();
+        options.insert("handle_token", Value::from(token.as_str()));
+        options.insert("reason", Value::from("Démarrer Goofy Chat avec la session pour recevoir vos messages."));
+        options.insert("autostart", Value::from(enable));
+        options.insert("commandline", Value::from(vec!["goofychat", super::AUTOSTART]));
+        options.insert("dbus-activatable", Value::from(false));
+        conn.call_method(
+            Some(DESKTOP),
+            "/org/freedesktop/portal/desktop",
+            Some("org.freedesktop.portal.Background"),
+            "RequestBackground",
+            &("", options),
+        )
+        .map_err(fail)?;
+
+        let answer = answers.next().ok_or("Réglage impossible : pas de réponse.")?.map_err(fail)?;
+        let (code, results): (u32, HashMap<String, OwnedValue>) =
+            answer.body().deserialize().map_err(fail)?;
+        if code != 0 {
+            return Err("Démarrage automatique refusé.".into());
+        }
+        // The portal reports what it actually did.
+        match results.get("autostart").map(|v| &**v) {
+            Some(Value::Bool(done)) if *done != enable => Err("Démarrage automatique refusé.".into()),
+            _ => Ok(()),
+        }
+    }
 }
 
 // ---- self-update ----

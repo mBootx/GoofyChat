@@ -14,7 +14,7 @@ use crate::{
 use dioxus::core::spawn_forever;
 use dioxus::prelude::*;
 use proto::{
-    limits, GuestbookEntry, NewConversation, NewGuestbookEntry, ProfileAnthem, ProfileCustom, Relation,
+    limits, GuestbookEntry, NewConversation, ProfileAnthem, ProfileCustom, Relation,
     SharedMedia, SharedMediaPage, Sticker, User, UserProfile, FONTS,
 };
 use std::cell::RefCell;
@@ -25,12 +25,16 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::HtmlAudioElement;
 
 #[wasm_bindgen(inline_js = r#"
-export async function profileUpload(inputId, maxBytes, types, error) {
+export async function profileUpload(inputId, maxBytes, types, error, encrypt) {
   const input = document.getElementById(inputId);
   const file = input?.files?.[0];
   if (input) input.value = "";
   if (!file) return "";
   if (!types.split(",").includes(file.type) || file.size > maxBytes) throw error;
+  if (encrypt) {
+    if (!window.GoofyCrypto) throw "Le chiffrement n'est pas encore prêt.";
+    return await window.GoofyCrypto.upload(file, file.name || "image");
+  }
   return await window.GoofyBridge.uploadBlob(file, file.name || "image");
 }
 export function profileNearBottom(id) {
@@ -43,10 +47,11 @@ export function profileScrollTo(id) {
 "#)]
 extern "C" {
     /// Checks the picked file (mime in `types`, comma separated, and size) and uploads it
-    /// with `GoofyBridge.uploadBlob`: the media id, "" when nothing was picked, or rejects
-    /// with `error` / the upload's French message.
+    /// with `GoofyBridge.uploadBlob`, or encrypted with `GoofyCrypto.upload` (`encrypt`,
+    /// for the sealed profile): the media id, "" when nothing was picked, or rejects with
+    /// `error` / the upload's French message.
     #[wasm_bindgen(catch, js_name = profileUpload)]
-    async fn profile_upload(input_id: &str, max_bytes: f64, types: &str, error: &str) -> Result<JsValue, JsValue>;
+    async fn profile_upload(input_id: &str, max_bytes: f64, types: &str, error: &str, encrypt: bool) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = profileNearBottom)]
     fn near_bottom(id: &str) -> bool;
     #[wasm_bindgen(js_name = profileScrollTo)]
@@ -70,9 +75,12 @@ fn use_profile(user_id: i64) -> (Signal<Option<UserProfile>>, Signal<bool>) {
         let _ = ctx.requests.read();
         let _ = ctx.blocked.read();
         let _ = ctx.session.read();
+        // Keys for a sealed profile may arrive later.
+        let _ = crate::e2ee::profiles_changed();
         spawn(async move {
             match api::get::<UserProfile>(&ctx.token(), &format!("/api/users/{user_id}")).await {
-                Ok(profile) => {
+                Ok(mut profile) => {
+                    crate::e2ee::dress_profile(ctx, &mut profile);
                     missing.set(false);
                     data.set(Some(profile));
                 }
@@ -272,15 +280,10 @@ fn card_font_var(user: &User) -> Option<String> {
         .map(|f| format!("--pc-font: 'GC {}', var(--app-font); ", f.name))
 }
 
-#[derive(Clone)]
-struct AudioHandle(Rc<RefCell<Option<HtmlAudioElement>>>);
-
-impl Drop for AudioHandle {
-    fn drop(&mut self) {
-        if let Some(a) = self.0.borrow_mut().take() {
-            let _ = a.pause();
-            let _ = a.remove_attribute("src");
-        }
+fn stop_audio(cell: &RefCell<Option<HtmlAudioElement>>) {
+    if let Some(a) = cell.borrow_mut().take() {
+        let _ = a.pause();
+        let _ = a.remove_attribute("src");
     }
 }
 
@@ -288,7 +291,12 @@ impl Drop for AudioHandle {
 fn AnthemPlayer(anthem: ProfileAnthem, autoplay: bool, pane: bool) -> Element {
     let mut playing = use_signal(|| false);
     let audio_cell = use_hook(|| Rc::new(RefCell::new(None::<HtmlAudioElement>)));
-    let _guard = use_hook(|| AudioHandle(audio_cell.clone()));
+    // Stops the song when the profile closes. (A Drop guard kept by `use_hook` would be
+    // cloned and dropped on every render, stopping the song right after it starts.)
+    {
+        let cell = audio_cell.clone();
+        use_drop(move || stop_audio(&cell));
+    }
 
     let (title, artist, url, start) = match &anthem {
         ProfileAnthem::Track { track, start } => (
@@ -314,9 +322,9 @@ fn AnthemPlayer(anthem: ProfileAnthem, autoplay: bool, pane: bool) -> Element {
         let audio_cell = audio_cell.clone();
         let url = url.clone();
         move || {
-            if let Some(prev) = audio_cell.borrow_mut().take() {
-                let _ = prev.pause();
-                let _ = prev.remove_attribute("src");
+            stop_audio(&audio_cell);
+            if url.is_empty() {
+                return;
             }
             if let Ok(audio) = HtmlAudioElement::new_with_src(&url) {
                 audio.set_loop(true);
@@ -422,7 +430,7 @@ fn ProfileCard(profile: UserProfile, #[props(default)] pane: bool) -> Element {
     rsx! {
         div { class: "{card_cls}", style: "{inline_style}",
             if !c.particles.is_empty() {
-                particles::ProfileParticles { kind: c.particles.clone(), color: c.particles_color.clone() }
+                particles::ProfileParticles { kind: c.particles.clone(), color: c.particles_color.clone(), custom: c.custom_particles.clone() }
             }
             div { class: "profile-banner banner-fx-{banner_fx_id}",
                 if let Some(banner) = profile.banner.clone() {
@@ -531,6 +539,7 @@ fn ProfileActions(profile: UserProfile) -> Element {
     let ctx = use_context::<Ctx>();
     let mut busy = use_signal(|| false);
     let mut menu = use_signal(|| false);
+    let mut safety = use_signal(|| false);
     let user = profile.user.clone();
     let id = user.id;
     let username = user.username.clone();
@@ -557,6 +566,9 @@ fn ProfileActions(profile: UserProfile) -> Element {
             }
             button { class: "ghost", onclick: { let user = user.clone(); move |_| call(ctx, user.clone(), direct) },
                 Icon { name: "phone" } "Appeler"
+            }
+            button { class: "ghost", onclick: move |_| safety.set(true),
+                Icon { name: "lock" } "Sécurité"
             }
         },
         Relation::Incoming => rsx! {
@@ -592,6 +604,9 @@ fn ProfileActions(profile: UserProfile) -> Element {
         }
         if menu() {
             ProfileMenu { user: user.clone(), friend: profile.relation == Relation::Friend, on_close: move |_| menu.set(false) }
+        }
+        if safety() {
+            crate::e2ee::SafetyCodeModal { user: user.clone(), on_close: move |_| safety.set(false) }
         }
     }
 }
@@ -851,12 +866,15 @@ fn ProfileGuestbook(user_id: i64, can_post: bool, #[props(default)] font: String
 
     use_hook(move || {
         spawn(async move {
-            if let Ok(list) = api::get::<Vec<GuestbookEntry>>(
+            if let Ok(mut list) = api::get::<Vec<GuestbookEntry>>(
                 &ctx.token(),
                 &format!("/api/users/{user_id}/guestbook"),
             )
             .await
             {
+                for entry in list.iter_mut() {
+                    crate::e2ee::open_entry(ctx, entry);
+                }
                 entries.set(list);
             }
         });
@@ -873,23 +891,14 @@ fn ProfileGuestbook(user_id: i64, can_post: bool, #[props(default)] font: String
         }
         sending.set(true);
         spawn(async move {
-            let payload = NewGuestbookEntry {
-                body: text,
-                sticker_id: st.map(|s| s.id),
-            };
-            match api::post::<_, GuestbookEntry>(
-                &ctx.token(),
-                &format!("/api/users/{user_id}/guestbook"),
-                &payload,
-            )
-            .await
-            {
+            // E2EE: sealed with the owner's audience key (friends only).
+            match crate::e2ee::post_guestbook(ctx, user_id, text, st.map(|s| s.media)).await {
                 Ok(created) => {
                     body.set(String::new());
                     picked_sticker.set(None);
                     entries.write().insert(0, created);
                 }
-                Err(e) => ctx.fail(e),
+                Err(e) => ctx.notify(e),
             }
             sending.set(false);
         });

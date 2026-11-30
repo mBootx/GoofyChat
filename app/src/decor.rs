@@ -147,9 +147,12 @@ fn LayerNode(layer: Layer, #[props(default)] index: Option<usize>, #[props(defau
         }
         LayerContent::Sticker { media_id } => {
             let class = format!("layer sticker{hide}");
+            let src = api::media_url(&media_id);
             rsx! {
                 div { class, style: place, "data-layer": data_layer, "data-v": data_v,
-                    img { src: api::media_url(&media_id), alt: "Sticker", draggable: "false", decoding: "async" }
+                    if !src.is_empty() {
+                        img { src, alt: "Sticker", draggable: "false", decoding: "async" }
+                    }
                 }
             }
         }

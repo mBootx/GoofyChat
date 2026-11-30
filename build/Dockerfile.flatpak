@@ -1,0 +1,7 @@
+# Packs the Flatpak bundle. Run through build/build-flatpak.sh. The app is compiled
+# by the Linux builder; this image only needs flatpak itself.
+FROM debian:trixie-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        flatpak desktop-file-utils ca-certificates \
+    && rm -rf /var/lib/apt/lists/*

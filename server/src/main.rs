@@ -2,10 +2,15 @@ mod account;
 mod api;
 mod auth;
 mod backup;
+mod blobs;
+mod downtify;
 mod error;
+mod events;
 mod friends;
 mod imaging;
 mod internal;
+mod keys;
+mod legacy;
 mod links;
 mod media;
 mod mentions;
@@ -15,10 +20,12 @@ mod notes;
 mod photos;
 mod presence;
 mod profiles;
+mod sealed;
 mod state;
 mod stickers;
 mod stories;
 mod temp_files;
+mod version;
 mod ws;
 
 #[cfg(test)]

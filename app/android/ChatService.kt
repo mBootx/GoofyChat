@@ -124,6 +124,9 @@ class ChatService : Service() {
         return START_STICKY
     }
 
+    private fun appVersion(): String =
+        runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: ""
+
     private fun connect() {
         handler.removeCallbacks(reconnect)
         socket?.cancel()
@@ -132,7 +135,7 @@ class ChatService : Service() {
         val request = Request.Builder().url("$server/api/ws").build()
         socket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                webSocket.send(JSONObject().put("type", "auth").put("token", token).toString())
+                webSocket.send(JSONObject().put("type", "auth").put("token", token).put("version", appVersion()).toString())
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -201,6 +204,34 @@ class ChatService : Service() {
                     manager.notify(1000 + conversationId, notification)
                 }
             }
+            "event" -> {
+                if (MainActivity.visible) return
+                val ev = event.optJSONObject("event") ?: return
+                if (!ev.optBoolean("counts", false) || ev.optBoolean("deleted", false)) return
+                val conversationId = ev.optInt("conversation_id", 0)
+                if (conversationId <= 0) return
+                val cached = getSharedPreferences(PREFS, MODE_PRIVATE).getString("conversations", null)
+                val title = cached?.let { runCatching { JSONObject(it).optString(conversationId.toString()) }.getOrNull() }
+                    ?.takeIf { it.isNotEmpty() } ?: "Goofy Chat"
+                val notification = Notification.Builder(this, "messages")
+                    .setSmallIcon(android.R.drawable.stat_notify_chat)
+                    .setContentTitle(title)
+                    .setContentText("Nouveau message")
+                    .setContentIntent(openApp())
+                    .setAutoCancel(true)
+                    .build()
+                manager.notify(1000 + conversationId, notification)
+            }
+            "events_read", "read" -> {
+                val mark = event.optJSONObject("mark") ?: return
+                if (mark.optString("user_id") == me) {
+                    val conversationId = event.optInt("conversation_id", 0)
+                    if (conversationId > 0) {
+                        manager.cancel(1000 + conversationId)
+                        manager.cancel("mention", conversationId)
+                    }
+                }
+            }
             "friends" -> {
                 if (MainActivity.visible) return
                 val notice = event.optJSONObject("notice") ?: return
@@ -235,6 +266,22 @@ class ChatService : Service() {
                     }
                     "accept", "reject", "hangup" -> manager.cancel(CALL_ID)
                 }
+            }
+            "outdated" -> {
+                if (!MainActivity.visible) {
+                    val notification = Notification.Builder(this, "messages")
+                        .setSmallIcon(android.R.drawable.stat_notify_chat)
+                        .setContentTitle("Mise à jour requise")
+                        .setContentText("Ouvrez Goofy Chat pour installer la nouvelle version.")
+                        .setContentIntent(openApp())
+                        .setAutoCancel(true)
+                        .build()
+                    manager.notify(999, notification)
+                }
+                handler.removeCallbacksAndMessages(null)
+                socket?.cancel()
+                socket = null
+                stopSelf()
             }
         }
     }

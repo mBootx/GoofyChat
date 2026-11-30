@@ -39,6 +39,22 @@ svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width:
 .link { color: var(--accent); padding: 8px; }
 .error { color: var(--danger); text-align: center; font-size: 14px; }
 
+/* E2EE: recovery passphrase screens (e2ee/setup.rs). */
+.e2ee-setup p.e2ee-explain { text-align: left; color: var(--text); background: var(--surface); border: 1px solid var(--line);
+  border-radius: 14px; padding: 12px 14px; }
+.e2ee-meter { display: flex; align-items: center; gap: 10px; margin-top: -6px; }
+.e2ee-meter-bar { display: flex; gap: 4px; flex: none; }
+.e2ee-meter-bar span { width: 28px; height: 5px; border-radius: 3px; background: var(--line); }
+.e2ee-meter small { color: var(--muted); font-size: 12px; }
+.e2ee-meter[data-level="1"] .e2ee-meter-bar span:nth-child(-n+1) { background: var(--danger); }
+.e2ee-meter[data-level="2"] .e2ee-meter-bar span:nth-child(-n+2) { background: #e0a526; }
+.e2ee-meter[data-level="3"] .e2ee-meter-bar span { background: #2fb36d; }
+.e2ee-check { display: flex; align-items: center; gap: 10px; font-size: 14px; cursor: pointer; }
+.e2ee-check input { width: 18px; height: 18px; accent-color: var(--accent); }
+.e2ee-changed { display: flex; align-items: center; gap: 8px; font-size: 13px; padding: 8px 12px; }
+.e2ee-changed svg { width: 16px; height: 16px; flex: none; }
+.media-loading { padding: 28px 18px; color: var(--muted); font-size: 13px; text-align: center; min-width: 160px; }
+
 header { display: flex; align-items: center; gap: 12px; padding: 12px 14px; background: var(--header-bg, var(--surface)); border-bottom: 1px solid var(--line); }
 header h2 { font-size: 19px; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 header small { display: block; color: var(--muted); font-size: 12px; font-weight: 400; }
@@ -354,3 +370,27 @@ body.dropping .chat .messages { outline: 3px dashed var(--accent); outline-offse
 .custom-asset-row .asset-name { flex: 1; min-width: 120px; font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .upload-btn { position: relative; display: inline-flex; align-items: center; gap: 6px; padding: 8px 12px; border-radius: 10px; background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); font-weight: 600; font-size: 13px; cursor: pointer; }
 .upload-btn input[type="file"] { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+
+/* ---------- E2EE devices, linking QR & safety codes ---------- */
+.e2ee-tabs { width: 100%; max-width: 360px; margin: 2px auto 6px; }
+.e2ee-link-box { display: flex; flex-direction: column; align-items: center; gap: 12px; width: 100%; max-width: 360px; }
+.e2ee-qr-wrap { display: flex; justify-content: center; padding: 10px; border-radius: 16px; background: #fff; border: 1px solid var(--line); align-self: center; }
+.e2ee-qr { width: 196px; height: 196px; display: block; }
+.e2ee-words { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; padding: 10px 12px; border-radius: 12px; background: var(--surface-2, var(--bg)); border: 1px solid var(--line); }
+.e2ee-words code { font-family: monospace; font-size: 13px; font-weight: 600; word-break: break-word; text-align: left; }
+.e2ee-card { display: flex; flex-direction: column; gap: 10px; }
+.e2ee-device-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 12px; background: var(--surface-2, var(--bg)); border: 1px solid var(--line); flex-wrap: wrap; }
+.e2ee-device-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.e2ee-device-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.e2ee-device-meta small { font-size: 12px; color: var(--muted); }
+.e2ee-device-actions { display: flex; align-items: center; gap: 10px; }
+.e2ee-device-edit { display: flex; align-items: center; gap: 8px; width: 100%; }
+.e2ee-device-edit .field { flex: 1; min-width: 0; }
+.e2ee-pill { font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
+.e2ee-pill.ok { background: color-mix(in srgb, #22c55e 18%, transparent); color: #22c55e; }
+.e2ee-phrase-form { display: flex; flex-direction: column; gap: 8px; padding-top: 6px; border-top: 1px solid var(--line); }
+.e2ee-friend-row { width: 100%; text-align: left; border-radius: 10px; padding: 8px 10px; background: var(--surface-2, var(--bg)); border: 1px solid var(--line); cursor: pointer; }
+.e2ee-safety-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px 16px; padding: 12px 16px; border-radius: 12px; background: var(--surface-2, var(--bg)); border: 1px solid var(--line); text-align: center; font-family: monospace; font-size: 18px; font-weight: 700; letter-spacing: .08em; font-variant-numeric: tabular-nums; }
+.e2ee-scan-box { display: flex; flex-direction: column; align-items: center; gap: 10px; }
+.e2ee-scan-video { width: 100%; max-width: 280px; aspect-ratio: 1; object-fit: cover; border-radius: 14px; background: #000; }
+.danger-text { color: var(--danger); }

@@ -140,7 +140,8 @@ pub fn Camera(conversation_id: i64) -> Element {
                         let message = NewMessage {
                             media_id: Some(media_id),
                             layers,
-                            track_id: track.map(|t| t.id),
+                            track_id: track.as_ref().map(|t| t.id.clone()),
+                            track,
                             ..Default::default()
                         };
                         chat::post_message(ctx, conversation_id, message).await;

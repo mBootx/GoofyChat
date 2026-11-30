@@ -250,8 +250,10 @@
 
 /* Scrapbook stickers over banner */
 .profile-scrapbook { position: absolute; inset: 0; pointer-events: none; z-index: 2; overflow: hidden; }
-.scrapbook-sticker { position: absolute; width: 64px; height: 64px; object-fit: contain; filter: drop-shadow(0 3px 8px #0005); }
-.profile-card.pane .scrapbook-sticker { width: 52px; height: 52px; }
+/* Sized from the banner's height (it is 3:1), so a sticker looks the same on every
+   screen; the "Taille" slider (0.4× to 2.2×) scales from there. */
+.scrapbook-sticker { position: absolute; height: 28%; width: auto; aspect-ratio: 1; max-width: none; object-fit: contain;
+  filter: drop-shadow(0 3px 8px #0005); }
 
 /* Animated Name Effects (global via ui::Name) */
 .name-fx { display: inline-block; }
@@ -329,13 +331,92 @@
 }
 .frame-pixel::before { border-radius: 8px; border: 3px solid var(--frame-color, var(--accent)); }
 .frame-cyber::before {
-  border-radius: 18%; border: 2.5px solid var(--frame-color, #00f0ff);
-  box-shadow: 0 0 10px var(--frame-color, #00f0ff);
+  border-radius: 50%; border: 2.5px solid var(--frame-color, #00f0ff);
+  box-shadow: 0 0 10px var(--frame-color, #00f0ff), inset 0 0 6px color-mix(in srgb, var(--frame-color, #00f0ff) 60%, transparent);
 }
 .frame-gold::before {
   background: linear-gradient(135deg, #fde047, #ca8a04, #fef08a);
   box-shadow: 0 0 12px #eab30888;
 }
+/* Profile editor: ready-made looks, saved looks, designers. */
+.style-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 8px; }
+.style-card { position: relative; min-height: 74px; border-radius: 14px; border: 1px solid var(--line); color: var(--text);
+  display: flex; flex-direction: column; align-items: flex-start; justify-content: flex-end; gap: 2px; padding: 8px 10px;
+  text-align: left; overflow: hidden; box-shadow: 0 1px 3px #0002; transition: transform var(--dur-fast) var(--ease-out); }
+.style-card:active { transform: scale(.97); }
+.style-card .style-emoji { font-size: 20px; line-height: 1; }
+.style-card .style-name { font-size: 12.5px; font-weight: 700; text-shadow: 0 1px 2px #0003; }
+.style-card.mine { padding: 0; }
+.style-card .style-apply { flex: 1; width: 100%; display: flex; flex-direction: column; align-items: flex-start; justify-content: flex-end;
+  gap: 2px; padding: 8px 10px; color: inherit; text-align: left; }
+.style-card .style-delete { position: absolute; top: 4px; right: 4px; width: 22px; height: 22px; border-radius: 50%;
+  background: #0006; color: #fff; font-size: 14px; line-height: 1; display: grid; place-items: center; }
+.designer { display: flex; flex-direction: column; gap: 8px; }
+.designer .setting-label { margin-top: 4px; }
+.designer-colors { flex-wrap: wrap; gap: 8px; }
+.designer-color { position: relative; display: inline-flex; }
+.designer-x { position: absolute; top: -6px; right: -6px; width: 18px; height: 18px; border-radius: 50%; background: var(--surface);
+  border: 1px solid var(--line); font-size: 12px; line-height: 1; display: grid; place-items: center; }
+.ghost.small { padding: 6px 10px; font-size: 13px; }
+
+/* New built-in frames. */
+.frame-aurora::before {
+  background: conic-gradient(from 0deg, #7ee8fa, #80ff72, #c084fc, #f472b6, #7ee8fa);
+  filter: blur(.4px) saturate(1.2); animation: gc-spin 5s linear infinite;
+  box-shadow: 0 0 14px #7ee8fa66;
+}
+.frame-ice::before {
+  border: 2.5px solid var(--frame-color, #a5f3fc);
+  box-shadow: 0 0 10px #67e8f9aa, inset 0 0 8px #e0f2fe88;
+  animation: gc-pulse-ring 2.6s ease-in-out infinite;
+}
+.frame-love::before {
+  background: radial-gradient(circle, transparent 55%, var(--frame-color, #ff4d8d) 56%, #ff8fb8 75%, transparent 76%);
+  box-shadow: 0 0 12px #ff4d8d88; animation: gc-heartbeat 1.3s ease-in-out infinite;
+}
+.frame-galaxy::before {
+  background: conic-gradient(from 90deg, #1e1b4b, #6d28d9, #db2777, #1e1b4b, #0ea5e9, #1e1b4b);
+  box-shadow: 0 0 16px #6d28d988; animation: gc-spin 8s linear infinite;
+}
+@keyframes gc-heartbeat { 0%, 100% { transform: scale(1); } 15% { transform: scale(1.09); } 30% { transform: scale(1); } 45% { transform: scale(1.06); } }
+
+/* The user's own frame (ui::custom_frame_vars sets --cf-*, data-cf-* pick style and motion). */
+.frame-custom::before {
+  inset: calc(-1 * var(--cf-w, 3px)); border-radius: 50%;
+  box-shadow: 0 0 var(--cf-glow, 0px) var(--cf-c1, #7c3aed);
+  animation-duration: var(--cf-speed, 3s); animation-iteration-count: infinite;
+}
+[data-cf-style="solid"].frame-custom::before { border: var(--cf-w) solid var(--cf-c1); }
+[data-cf-style="dashed"].frame-custom::before { border: var(--cf-w) dashed var(--cf-c1); }
+[data-cf-style="dotted"].frame-custom::before { border: var(--cf-w) dotted var(--cf-c1); }
+[data-cf-style="double"].frame-custom::before { border: calc(var(--cf-w) + 2px) double var(--cf-c1); }
+[data-cf-style="gradient"].frame-custom::before { background: linear-gradient(135deg, var(--cf-c1), var(--cf-c2), var(--cf-c3)); }
+[data-cf-style="conic"].frame-custom::before { background: conic-gradient(var(--cf-c1), var(--cf-c2), var(--cf-c3), var(--cf-c1)); }
+[data-cf-anim="spin"].frame-custom::before { animation-name: gc-spin; animation-timing-function: linear; }
+[data-cf-anim="pulse"].frame-custom::before { animation-name: gc-pulse-ring; animation-timing-function: ease-in-out; }
+[data-cf-anim="breathe"].frame-custom::before { animation-name: gc-breathe; animation-timing-function: ease-in-out; }
+[data-cf-anim="blink"].frame-custom::before { animation-name: gc-blink; animation-timing-function: steps(1, end); }
+[data-cf-anim="wobble"].frame-custom::before { animation-name: gc-wobble; animation-timing-function: ease-in-out; }
+[data-cf-anim="hue"].frame-custom::before { animation-name: gc-hue; animation-timing-function: linear; }
+@keyframes gc-breathe { 0%, 100% { opacity: .45; } 50% { opacity: 1; } }
+@keyframes gc-blink { 0%, 100% { opacity: 1; } 50% { opacity: .15; } }
+@keyframes gc-wobble { 0%, 100% { transform: rotate(-10deg); } 50% { transform: rotate(10deg); } }
+@keyframes gc-hue { to { filter: hue-rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .frame-custom::before, .frame-aurora::before, .frame-galaxy::before, .frame-love::before, .frame-ice::before { animation: none; } }
+:root[data-motion="reduced"] .frame-custom::before { animation: none; }
+
+/* New name effects. */
+.name-fx-aurora {
+  background: linear-gradient(90deg, #7ee8fa, #80ff72, #c084fc, #f472b6, #7ee8fa); background-size: 300% 100%;
+  -webkit-background-clip: text; background-clip: text; color: transparent !important;
+  animation: gc-shimmer 6s ease-in-out infinite alternate;
+}
+.name-fx-chrome {
+  background: linear-gradient(180deg, #f8fafc 0%, #94a3b8 45%, #e2e8f0 55%, #475569 100%);
+  -webkit-background-clip: text; background-clip: text; color: transparent !important;
+  filter: drop-shadow(0 1px 0 #0006);
+}
+
 @keyframes gc-spin { to { transform: rotate(360deg); } }
 @keyframes gc-pulse-ring { 0%, 100% { transform: scale(1); opacity: .9; } 50% { transform: scale(1.07); opacity: 1; } }
 

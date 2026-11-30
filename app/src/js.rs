@@ -12,9 +12,14 @@ extern "C" {
     pub fn clear_session();
 
     pub fn connect(server: &str, token: &str, user_id: f64, callback: &JsValue);
+    /// Sent with the socket's sign-in and with the JS uploads (`x-app-version`).
+    #[wasm_bindgen(js_name = setAppVersion)]
+    pub fn set_app_version(version: &str);
     pub fn disconnect();
     #[wasm_bindgen(js_name = logoutNative)]
     pub fn logout_native();
+    #[wasm_bindgen(js_name = cacheConversations)]
+    pub fn cache_conversations(json: &str);
 
     #[wasm_bindgen(js_name = sendTyping)]
     pub fn send_typing(conversation: f64);
@@ -44,6 +49,9 @@ extern "C" {
     pub fn on_call_state(callback: &JsValue);
     #[wasm_bindgen(js_name = startCall)]
     pub fn start_call(conversation: f64, peer: &str, video: bool);
+    /// Mesh call with everyone in a group conversation; `title`: the group's name.
+    #[wasm_bindgen(js_name = startGroupCall)]
+    pub fn start_group_call(conversation: f64, title: &str, video: bool);
     #[wasm_bindgen(js_name = acceptCall)]
     pub fn accept_call();
     #[wasm_bindgen(js_name = rejectCall)]
@@ -61,6 +69,8 @@ extern "C" {
     pub fn toggle_fullscreen(element_id: &str);
     #[wasm_bindgen(js_name = syncCallMedia)]
     pub fn sync_call_media();
+    #[wasm_bindgen(js_name = deliverCallSignal)]
+    pub fn deliver_call_signal(from_json: &str, signal_json: &str);
 
     // ---- layout and keyboard ----
 

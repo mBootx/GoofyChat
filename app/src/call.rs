@@ -33,6 +33,134 @@ pub struct CallView {
     pub remote_camera: bool,
     #[serde(default)]
     pub since: i64,
+    /// A group conversation's call (a mesh, see `startGroupCall` in bridge.js).
+    #[serde(default)]
+    pub group: bool,
+    #[serde(default)]
+    pub conversation: i64,
+    /// Group calls: everyone else in the call.
+    #[serde(default)]
+    pub participants: Vec<Participant>,
+}
+
+#[derive(Clone, Default, Deserialize, PartialEq)]
+pub struct Participant {
+    pub id: i64,
+    pub name: String,
+    #[serde(default)]
+    pub avatar: Option<String>,
+    #[serde(default)]
+    pub speaking: bool,
+    #[serde(default)]
+    pub camera: bool,
+    #[serde(default)]
+    pub connected: bool,
+}
+
+/// Columns of the group call grid for `tiles` tiles.
+fn group_columns(tiles: usize, wide: bool) -> usize {
+    match (tiles, wide) {
+        (0..=1, _) => 1,
+        (2, false) => 1,
+        (2..=4, _) => 2,
+        (_, true) => 3,
+        _ => 2,
+    }
+}
+
+/// Group call screen: a tile per participant (camera or photo), speaking rings.
+#[component]
+fn GroupStage(call: CallView, wide: bool) -> Element {
+    let ctx = use_context::<Ctx>();
+    let me = ctx.session.read().as_ref().map(|s| s.user.clone());
+    let me_name = me.as_ref().map(|u| u.display_name.clone()).unwrap_or_else(|| "Vous".to_string());
+    let me_photo = me.as_ref().and_then(|u| u.avatar.clone());
+    let title = ctx
+        .conversations
+        .read()
+        .iter()
+        .find(|c| c.id == call.conversation)
+        .map(|c| c.name.clone())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| call.peer.clone());
+    let kind = if call.video { "Appel vidéo de groupe" } else { "Appel de groupe" };
+    let show_local_cam = call.video && !call.camera_off;
+    let columns = group_columns(call.participants.len() + 1, wide);
+    let status = match call.state.as_str() {
+        "calling" => "Ça sonne chez les membres…",
+        "connecting" => "Connexion…",
+        _ => "",
+    };
+    let count = call.participants.len() + 1;
+    let class = if wide { "call stage group-call" } else { "call stage group-call full" };
+    rsx! {
+        div { id: "call-stage", class, onmounted: move |_| js::sync_call_media(),
+            div { class: "call-top",
+                div { class: "call-meta",
+                    h2 { "{title}" }
+                    span { class: "call-badge", "{kind} · {count}" }
+                    if call.state == "connected" {
+                        span { class: "call-timer", id: "call-timer", "data-t": "0:00" }
+                    } else {
+                        span { class: "call-badge", "{status}" }
+                    }
+                }
+            }
+            div { class: "call-grid group", style: "grid-template-columns: repeat({columns}, minmax(0, 1fr))",
+                div { class: ui::pick(call.speaking_local, "call-tile speaking", "call-tile"), style: "{tile_tint(&me_name)}",
+                    video { id: "local-video", class: ui::pick(show_local_cam, "mirror", "media-hidden"),
+                        autoplay: true, playsinline: true, muted: true }
+                    if !show_local_cam {
+                        div { class: "call-tile-avatar",
+                            ui::Avatar { name: me_name.clone(), photo: me_photo.clone(), animate: true }
+                        }
+                    }
+                    div { class: "call-tile-label",
+                        if call.muted { ui::Icon { name: "micoff" } }
+                        "{me_name}"
+                    }
+                }
+                for p in call.participants.iter().cloned() {
+                    div { key: "{p.id}",
+                        class: if p.speaking { "call-tile speaking" } else if p.connected { "call-tile" } else { "call-tile waiting" },
+                        style: "{tile_tint(&p.name)}",
+                        video { id: "remote-video-{p.id}", class: ui::pick(p.camera, "", "media-hidden"),
+                            autoplay: true, playsinline: true, onmounted: move |_| js::sync_call_media() }
+                        if !p.camera {
+                            div { class: "call-tile-avatar",
+                                ui::Avatar { name: p.name.clone(), photo: p.avatar.clone().filter(|a| !a.is_empty()), animate: true }
+                            }
+                        }
+                        div { class: "call-tile-label",
+                            "{p.name}"
+                            if !p.connected { " · connexion…" }
+                        }
+                    }
+                }
+            }
+            div { class: "call-dock",
+                div { class: "call-bar",
+                    button {
+                        class: ui::pick(call.muted, "round on", "round"),
+                        title: ui::pick(call.muted, "Activer le micro", "Couper le micro"),
+                        onclick: move |_| js::toggle_mute(),
+                        ui::Icon { name: ui::pick(call.muted, "micoff", "mic") }
+                    }
+                    if call.video {
+                        button {
+                            class: ui::pick(call.camera_off, "round on", "round"),
+                            title: ui::pick(call.camera_off, "Activer la caméra", "Couper la caméra"),
+                            onclick: move |_| js::toggle_camera(),
+                            ui::Icon { name: ui::pick(call.camera_off, "videooff", "video") }
+                        }
+                    }
+                    button { class: "round red", title: "Quitter l'appel", onclick: move |_| js::hangup(),
+                        ui::Icon { name: "hangup" }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn tile_tint(name: &str) -> String {
@@ -92,6 +220,11 @@ pub fn CallOverlay(call: Signal<CallView>, #[props(default)] wide: bool) -> Elem
         fullscreen.set(!fullscreen());
     };
     let call = call_view;
+
+    // Group call, once answered (ringing uses the screen below).
+    if active && call.group && call.state != "incoming" {
+        return rsx! { GroupStage { call, wide } };
+    }
 
     // Desktop connected stage (covers the main pane only).
     if is_stage {
@@ -249,7 +382,18 @@ pub fn CallOverlay(call: Signal<CallView>, #[props(default)] wide: bool) -> Elem
     }
 
     let kind = if call.video { "Appel vidéo" } else { "Appel vocal" };
+    let group_name = ctx
+        .conversations
+        .read()
+        .iter()
+        .find(|c| call.group && c.id == call.conversation)
+        .map(|c| c.name.clone())
+        .unwrap_or_default();
     let (headline, status) = match call.state.as_str() {
+        "incoming" if call.group => (
+            format!("{} lance un appel de groupe", call.peer),
+            if group_name.is_empty() { kind.to_string() } else { format!("{kind} · {group_name}") },
+        ),
         "incoming" => (format!("{} vous appelle…", call.peer), kind.to_string()),
         "calling" => (call.peer.clone(), format!("{kind} · ça sonne…")),
         "connecting" => (call.peer.clone(), "Connexion…".to_string()),

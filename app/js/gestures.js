@@ -4,7 +4,7 @@
 // - Double tap / double click: "double:<id>".
 // - Single tap on a photo of a message (img[data-view]): "tap:<id>", sent once it is clear
 //   the tap is not the start of a double tap.
-// - Swipe left (> 10 px, mostly horizontal) on a bubble: it follows the finger; released past
+// - Swipe right (> 10 px, mostly horizontal) on a bubble: it follows the finger; released past
 //   56 px it reports "reply:<id>".
 // Other modules are reached through globals only (window.GoofyBridge).
 
@@ -63,7 +63,7 @@ export function attachGestures(containerId, callback) {
       }, LONG_MS);
     }
   };
-  // ---- swipe left to reply ----
+  // ---- swipe right to reply ----
   const reduced = () => matchMedia("(prefers-reduced-motion: reduce)").matches
     || document.documentElement.dataset.motion === "reduced";
   const startSwipe = (e) => {
@@ -87,17 +87,17 @@ export function attachGestures(containerId, callback) {
   };
   const moveSwipe = (e) => {
     const s = swipe;
-    const raw = Math.max(0, s.x - e.clientX);
+    const raw = Math.max(0, e.clientX - s.x);
     // Follows the finger up to 56 px, then with resistance, never beyond 80 px.
     const d = raw <= SWIPE_PX ? raw : Math.min(SWIPE_MAX, SWIPE_PX + (raw - SWIPE_PX) * 0.4);
     s.dx = raw;
     const move = reduced() ? 0 : d;
-    s.bubble.style.transform = `translateX(${-move}px)`;
+    s.bubble.style.transform = `translateX(${move}px)`;
     const ready = raw >= SWIPE_PX;
     if (ready && !s.passed) vibrate(10);
     s.passed = ready;
     const progress = Math.min(1, d / SWIPE_PX);
-    s.icon.style.left = `${s.rect.right - d / 2}px`;
+    s.icon.style.left = `${s.rect.left + d / 2}px`;
     s.icon.style.top = `${s.rect.top + s.rect.height / 2}px`;
     s.icon.style.opacity = String(progress);
     s.icon.style.transform = `scale(${0.6 + 0.4 * progress})`;
@@ -128,7 +128,7 @@ export function attachGestures(containerId, callback) {
     if (!press) return;
     const dx = e.clientX - press.x;
     const dy = e.clientY - press.y;
-    if (dx < -MOVE_PX && Math.abs(dx) > Math.abs(dy) && startSwipe(e)) {
+    if (dx > MOVE_PX && Math.abs(dx) > Math.abs(dy) && startSwipe(e)) {
       moveSwipe(e);
       return;
     }

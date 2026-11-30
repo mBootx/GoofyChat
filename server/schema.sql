@@ -30,7 +30,9 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
     user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    -- E2EE: the device this session published (POST /api/keys/devices).
+    device_id  TEXT
 );
 
 CREATE TABLE IF NOT EXISTS conversations (
@@ -42,13 +44,23 @@ CREATE TABLE IF NOT EXISTS conversations (
     -- 0.7.0: the pinned message (not a foreign key: it can vanish with its author).
     pinned_message_id INTEGER,
     pinned_by         INTEGER,
-    pinned_at         INTEGER
+    pinned_at         INTEGER,
+    -- E2EE: epoch of the conversation secret and SHA-256 (hex) of its delivery token;
+    -- NULL when membership changed and a member must start the next epoch.
+    e2ee_epoch        INTEGER NOT NULL DEFAULT 0,
+    delivery_hash     TEXT,
+    -- E2EE step 7: migration lease and completion flag for pre-0.7.0 plaintext messages.
+    legacy_migrated   INTEGER NOT NULL DEFAULT 0,
+    legacy_claimer    TEXT,
+    legacy_claimed_at INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS members (
     conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
     user_id         INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     last_read       INTEGER NOT NULL DEFAULT 0,
+    -- E2EE: read mark on events.
+    last_read_event INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (conversation_id, user_id)
 );
 
@@ -292,3 +304,117 @@ CREATE TABLE IF NOT EXISTS temp_files (
     expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_temp_files_expires ON temp_files(expires_at);
+
+-- ---- E2EE (docs/plan-e2ee.md): the server stores and routes, never reads. ----
+
+-- Public part of each user's master signing key.
+CREATE TABLE IF NOT EXISTS master_keys (
+    user_id    INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    public_key TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS devices (
+    user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    device_id    TEXT NOT NULL,
+    -- JSON of proto::e2ee::DeviceKeys (never changes).
+    keys         TEXT NOT NULL,
+    name         TEXT NOT NULL DEFAULT '',
+    -- JSON of proto::e2ee::OneTimeKey, handed out when no one-time key is left.
+    fallback_key TEXT,
+    created_at   INTEGER NOT NULL,
+    last_seen    INTEGER NOT NULL,
+    PRIMARY KEY (user_id, device_id)
+);
+
+CREATE TABLE IF NOT EXISTS one_time_keys (
+    user_id   INTEGER NOT NULL,
+    device_id TEXT NOT NULL,
+    key_id    TEXT NOT NULL,
+    -- JSON of proto::e2ee::OneTimeKey.
+    key       TEXT NOT NULL,
+    PRIMARY KEY (user_id, device_id, key_id),
+    FOREIGN KEY (user_id, device_id) REFERENCES devices(user_id, device_id) ON DELETE CASCADE
+);
+
+-- Olm messages waiting for one device. The sender is known (sessions are authenticated).
+CREATE TABLE IF NOT EXISTS to_device (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER NOT NULL,
+    device_id     TEXT NOT NULL,
+    sender_user   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    sender_device TEXT NOT NULL,
+    -- JSON of proto::e2ee::Envelope.
+    envelope      TEXT NOT NULL,
+    created_at    INTEGER NOT NULL,
+    FOREIGN KEY (user_id, device_id) REFERENCES devices(user_id, device_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_to_device_target ON to_device(user_id, device_id, id);
+CREATE INDEX IF NOT EXISTS idx_to_device_created ON to_device(created_at);
+
+-- Key backup sealed by the app, and its backup key wrapped by the recovery passphrase.
+CREATE TABLE IF NOT EXISTS key_backups (
+    user_id    INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    wrapped    TEXT NOT NULL,
+    backup     TEXT NOT NULL,
+    version    INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+-- Sticker library and synced settings, sealed by the app.
+CREATE TABLE IF NOT EXISTS account_data (
+    user_id    INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    data       TEXT NOT NULL,
+    version    INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+-- Encrypted files, stored in DATA_DIR/media/<id> next to the legacy media (same backups).
+CREATE TABLE IF NOT EXISTS blobs (
+    id         TEXT PRIMARY KEY,
+    owner_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    size       INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_blobs_owner ON blobs(owner_id);
+
+-- Each user's audience key epoch (E2EE step 4). needs_rotation: a friendship ended since.
+CREATE TABLE IF NOT EXISTS audience_epochs (
+    user_id        INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    epoch          INTEGER NOT NULL,
+    needs_rotation INTEGER NOT NULL DEFAULT 0
+);
+
+-- What keeps a blob: kind 'event' (ref_id = events.id), 'account', 'profile' or 'note'
+-- (ref_id = user id), 'story' (stories.id) or 'guestbook' (profile_guestbook.id).
+-- Blobs without a live reference are deleted a day after upload.
+CREATE TABLE IF NOT EXISTS blob_refs (
+    blob_id TEXT NOT NULL,
+    kind    TEXT NOT NULL,
+    ref_id  INTEGER NOT NULL,
+    PRIMARY KEY (blob_id, kind, ref_id)
+);
+CREATE INDEX IF NOT EXISTS idx_blob_refs_ref ON blob_refs(kind, ref_id);
+
+-- Encrypted conversation log. No sender: it is inside the blob.
+CREATE TABLE IF NOT EXISTS events (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    created_at      INTEGER NOT NULL,
+    blob            BLOB NOT NULL,
+    -- SHA-256 (hex) of the sender's delete secret.
+    delete_hash     TEXT,
+    counts          INTEGER NOT NULL DEFAULT 1,
+    deleted         INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_events_conv ON events(conversation_id, id);
+
+-- Short-lived QR / 6-word device-linking rendezvous (E2EE step 6, 5-minute TTL).
+CREATE TABLE IF NOT EXISTS device_links (
+    code_hash  TEXT PRIMARY KEY,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    request    TEXT NOT NULL,
+    answer     TEXT,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_device_links_user ON device_links(user_id);

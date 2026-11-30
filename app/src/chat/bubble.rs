@@ -14,6 +14,10 @@ pub fn toggle_reaction(ctx: Ctx, message: &Message, emoji: String) {
     let me = ctx.my_id();
     let same = message.reactions.iter().any(|r| r.user_id == me && r.emoji == emoji);
     let body = React { emoji: (!same).then_some(emoji) };
+    if crate::e2ee::is_event(message.id) {
+        crate::e2ee::react(ctx, message.conversation_id, message.id, body.emoji);
+        return;
+    }
     let path = format!("/api/messages/{}/reaction", message.id);
     spawn_forever(async move {
         if let Err(e) = api::put_unit(&ctx.token(), &path, &body).await {
@@ -117,6 +121,9 @@ pub fn Bubble(
     heart: u32,
     /// Locked conversation: reactions cannot change.
     locked: bool,
+    /// Group chats: the sender's bubble color (`colors::color_of`), empty otherwise.
+    #[props(default)]
+    color: String,
 ) -> Element {
     let ctx = use_context::<Ctx>();
     let me = ctx.my_id();
@@ -142,8 +149,17 @@ pub fn Bubble(
     let runs = if m.body.contains('@') { mention_runs(&m.body, &members) } else { vec![(m.body.clone(), None)] };
     let edited = m.edited_at.is_some() && !m.deleted;
     let pops = (heart > 0).then_some(heart);
+    let style = if color.is_empty() || mine || sticker { String::new() } else { super::colors::bubble_style(&color) };
+    if !style.is_empty() {
+        class.push_str(" member-colored");
+    }
+    let sticker_src = if sticker {
+        m.media.as_ref().map(|media| api::media_url(&media.id)).unwrap_or_default()
+    } else {
+        String::new()
+    };
     rsx! {
-        div { class, "data-msg": "{m.id}",
+        div { class, style, "data-msg": "{m.id}",
             if group && !mine {
                 div { class: "who", ui::Name { user: m.sender.clone() } }
             }
@@ -161,7 +177,11 @@ pub fn Bubble(
             }
             if let Some(media) = m.media.clone() {
                 if sticker {
-                    img { class: "sticker-img", src: api::media_url(&media.id), alt: "Sticker", draggable: "false", decoding: "async" }
+                    if sticker_src.is_empty() {
+                        div { class: "media-loading", "🔒 Déchiffrement…" }
+                    } else {
+                        img { class: "sticker-img", src: sticker_src, alt: "Sticker", draggable: "false", decoding: "async" }
+                    }
                 } else if layered {
                     // Exactly the displayed media rectangle (uncropped), so the layers land
                     // where they were placed (contract §5.2).
@@ -191,6 +211,9 @@ pub fn Bubble(
                 }
             }
             div { class: "time",
+                if m.imported && !m.deleted {
+                    span { class: "edited", "importé" }
+                }
                 if edited {
                     span { class: "edited", "modifié" }
                 }
@@ -277,6 +300,10 @@ fn NoteQuoteLine(note: NoteQuote) -> Element {
 #[component]
 fn Attachment(media: Media, message: i64, mine: bool) -> Element {
     let url = api::media_url(&media.id);
+    // Encrypted file still being downloaded and decrypted.
+    if url.is_empty() {
+        return rsx! { div { class: "media-loading", "🔒 Déchiffrement…" } };
+    }
     // Voice messages are recorded in a WebM container, always declared audio/*.
     match media.mime.split('/').next().unwrap_or("") {
         // A tap opens the viewer (reported by gestures.js once it is not a double tap).
@@ -447,7 +474,7 @@ pub fn MessageMenu(
                     Icon { name: "edit" } "Modifier"
                 }
             }
-            if mine && !m.deleted {
+            if mine && !m.deleted && !m.imported {
                 button { class: "msg-menu-item danger", role: "menuitem",
                     onclick: move |_| {
                         if !confirm_delete() {
@@ -456,8 +483,13 @@ pub fn MessageMenu(
                         }
                         on_close.call(());
                         let path = delete_path.clone();
+                        let (conversation, id) = (m.conversation_id, m.id);
                         spawn_forever(async move {
-                            if let Err(e) = api::delete(&ctx.token(), &path).await {
+                            if crate::e2ee::is_event(id) {
+                                if let Err(e) = crate::e2ee::delete(ctx, conversation, id).await {
+                                    ctx.notify(e);
+                                }
+                            } else if let Err(e) = api::delete(&ctx.token(), &path).await {
                                 ctx.fail(e);
                             }
                         });

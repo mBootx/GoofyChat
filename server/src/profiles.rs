@@ -32,6 +32,7 @@ pub fn hydrate_user_cosmetics(user: &mut User, custom_json: &str) {
         user.name_color_2 = custom.name_color_2;
         user.avatar_frame = custom.avatar_frame;
         user.avatar_frame_color = custom.avatar_frame_color;
+        user.avatar_frame_custom = custom.custom_frame.filter(|_| user.avatar_frame == "custom");
         user.avatar_shape = if custom.avatar_shape.is_empty() {
             "circle".into()
         } else {
@@ -102,6 +103,9 @@ pub async fn upload_font(
     Auth(user): Auth,
     multipart: Multipart,
 ) -> Result<Json<Media>> {
+    if state.e2ee_cutover() {
+        return Err(crate::legacy::retired());
+    }
     if !state.allow(user.id.to_string(), "upload-font", 20, Duration::from_secs(3600)) {
         return Err(Error(StatusCode::TOO_MANY_REQUESTS, "Trop d'envois, patientez.".into()));
     }
@@ -126,6 +130,9 @@ pub async fn upload_anthem_audio(
     Auth(user): Auth,
     multipart: Multipart,
 ) -> Result<Json<Media>> {
+    if state.e2ee_cutover() {
+        return Err(crate::legacy::retired());
+    }
     if !state.allow(user.id.to_string(), "upload-anthem", 20, Duration::from_secs(3600)) {
         return Err(Error(StatusCode::TOO_MANY_REQUESTS, "Trop d'envois, patientez.".into()));
     }
@@ -210,6 +217,21 @@ pub async fn update_profile(
     Auth(user): Auth,
     Json(input): Json<Profile>,
 ) -> Result<Json<User>> {
+    if state.e2ee_cutover()
+        && (input.bio.is_some()
+            || input.banner_id.is_some()
+            || input.remove_banner
+            || input.name_font.is_some()
+            || input.name_color.is_some()
+            || input.name_font_media.is_some()
+            || input.remove_name_font_media
+            || input.profile_font.is_some()
+            || input.profile_font_media.is_some()
+            || input.remove_profile_font_media
+            || input.custom.is_some())
+    {
+        return Err(crate::legacy::retired());
+    }
     let display_name = input.display_name.trim().to_string();
     if !(1..=40).contains(&display_name.chars().count()) {
         return Err(bad("Nom affiché : 1 à 40 caractères."));
@@ -412,6 +434,10 @@ pub async fn profile(
         _ => None,
     };
     let online = matches!(relation, Relation::Friend | Relation::Me) && presence::is_online(&state, id);
+    let sealed = match relation {
+        Relation::Friend | Relation::Me => crate::sealed::profile_of(&state, id).await?,
+        _ => None,
+    };
     Ok(Json(UserProfile {
         user,
         bio,
@@ -422,6 +448,7 @@ pub async fn profile(
         online,
         direct_id: friends::direct_id(&state, me.id, id).await?,
         custom,
+        sealed,
     }))
 }
 
@@ -511,6 +538,7 @@ struct GuestbookRow {
     body: String,
     sticker_media: Option<String>,
     created_at: i64,
+    sealed: String,
     #[sqlx(flatten)]
     author: UserRow,
 }
@@ -524,6 +552,7 @@ impl From<GuestbookRow> for GuestbookEntry {
             body: r.body,
             sticker_media: r.sticker_media,
             created_at: r.created_at,
+            sealed: Some(r.sealed).filter(|s| !s.is_empty()),
         }
     }
 }
@@ -537,7 +566,7 @@ pub async fn guestbook_list(
         return Err(no_user());
     }
     let rows: Vec<GuestbookRow> = sqlx::query_as(&format!(
-        "SELECT g.id, g.profile_user_id, g.body, g.sticker_media, g.created_at, {USER_COLS}
+        "SELECT g.id, g.profile_user_id, g.body, g.sticker_media, g.created_at, g.sealed, {USER_COLS}
          FROM profile_guestbook g
          JOIN users u ON u.id = g.author_id
          WHERE g.profile_user_id = ?
@@ -546,7 +575,9 @@ pub async fn guestbook_list(
     .bind(id)
     .fetch_all(&state.db)
     .await?;
-    Ok(Json(rows.into_iter().map(Into::into).collect()))
+    // Sealed entries are for the owner's friends: others do not even see who wrote.
+    let friend = matches!(friends::relation(&state, me.id, id).await?, Relation::Me | Relation::Friend);
+    Ok(Json(rows.into_iter().filter(|r| friend || r.sealed.is_empty()).map(Into::into).collect()))
 }
 
 pub async fn guestbook_post(
@@ -555,6 +586,9 @@ pub async fn guestbook_post(
     Path(id): Path<i64>,
     Json(input): Json<NewGuestbookEntry>,
 ) -> Result<Json<GuestbookEntry>> {
+    if state.e2ee_cutover() {
+        return Err(crate::legacy::retired());
+    }
     if !friends::visible(&state, me.id, id).await? {
         return Err(no_user());
     }
@@ -609,6 +643,7 @@ pub async fn guestbook_post(
         body,
         sticker_media,
         created_at,
+        sealed: None,
     }))
 }
 
@@ -635,5 +670,21 @@ pub async fn guestbook_delete(
     if let Some(media_id) = sticker_media {
         media::discard(&state, &media_id).await?;
     }
+    crate::sealed::drop_refs(&state, "guestbook", entry_id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Unsealed guestbook entries on `user_id`'s wall, oldest first, for E2EE migration.
+pub(crate) async fn legacy_guestbook_of(state: &AppState, user_id: i64) -> Result<Vec<GuestbookEntry>> {
+    let rows: Vec<GuestbookRow> = sqlx::query_as(&format!(
+        "SELECT g.id, g.profile_user_id, g.body, g.sticker_media, g.created_at, g.sealed, {USER_COLS}
+         FROM profile_guestbook g
+         JOIN users u ON u.id = g.author_id
+         WHERE g.profile_user_id = ? AND g.sealed = ''
+         ORDER BY g.id ASC"
+    ))
+    .bind(user_id)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(rows.into_iter().map(Into::into).collect())
 }

@@ -60,13 +60,16 @@ pub struct StoryRow {
     pub layers: String,
     #[sqlx(flatten)]
     pub track: music::TrackCols,
+    /// E2EE: sealed with the author's audience key ('' for plaintext stories).
+    pub sealed: String,
 }
 
 pub const SELECT: &str = "SELECT s.id, s.author_id, s.media_id, s.poster_id, s.source_id, s.is_video,
     s.state, s.width, s.height, s.duration_ms, s.created_at, s.expires_at,
     COALESCE(s.media_id, src.media_id) AS file_id, COALESCE(s.poster_id, src.poster_id) AS poster,
     CASE WHEN s.source_id IS NULL THEN s.compressed ELSE COALESCE(src.compressed, 0) END AS compressed,
-    s.layers, s.track_id, s.track_title, s.track_artist, s.track_album, s.track_duration, s.track_cover
+    s.layers, s.track_id, s.track_title, s.track_artist, s.track_album, s.track_duration, s.track_cover,
+    s.sealed
     FROM stories s LEFT JOIN stories src ON src.id = s.source_id";
 
 pub async fn load(state: &AppState, id: i64) -> Result<Option<StoryRow>> {
@@ -110,6 +113,9 @@ pub fn story_of(state: &AppState, row: &StoryRow, seen: bool) -> Story {
         reshared_from: row.source_id,
         layers: stickers::parse_layers(&row.layers),
         track: row.track.track(state),
+        sealed: Some(row.sealed.clone()).filter(|s| !s.is_empty()),
+        media: None,
+        poster: None,
     }
 }
 
@@ -137,7 +143,7 @@ fn too_many_live() -> Error {
 }
 
 /// Refuses a new live story beyond the limits (count, then rate).
-async fn check_limits(state: &AppState, author: i64) -> Result<()> {
+pub async fn check_limits(state: &AppState, author: i64) -> Result<()> {
     let (live,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM stories WHERE author_id = ? AND state IN ('live', 'processing')",
     )
@@ -158,6 +164,9 @@ pub async fn create(
     Auth(user): Auth,
     Json(input): Json<NewStory>,
 ) -> Result<Json<Story>> {
+    if state.e2ee_cutover() {
+        return Err(crate::legacy::retired());
+    }
     let found: Option<(String, i64)> = sqlx::query_as("SELECT mime, size FROM media WHERE id = ? AND owner_id = ?")
         .bind(&input.media_id)
         .bind(user.id)
@@ -337,6 +346,7 @@ async fn remove(state: &AppState, row: &StoryRow) -> Result<()> {
     for file in [&row.media_id, &row.poster_id].into_iter().flatten() {
         media::discard(state, file).await?;
     }
+    crate::sealed::drop_refs(state, "story", row.id).await?;
     Ok(())
 }
 
@@ -391,9 +401,9 @@ pub async fn reshare(State(state): State<AppState>, Auth(me): Auth, Path(id): Pa
     // The layers and the song come along.
     let new = sqlx::query(
         "INSERT INTO stories (author_id, source_id, is_video, state, width, height, duration_ms, created_at, expires_at,
-           layers, track_id, track_title, track_artist, track_album, track_duration, track_cover)
+           layers, track_id, track_title, track_artist, track_album, track_duration, track_cover, sealed)
          SELECT author_id, id, is_video, 'live', width, height, duration_ms, ?, ?,
-           layers, track_id, track_title, track_artist, track_album, track_duration, track_cover
+           layers, track_id, track_title, track_artist, track_album, track_duration, track_cover, sealed
          FROM stories WHERE id = ?",
     )
     .bind(now)
@@ -407,6 +417,7 @@ pub async fn reshare(State(state): State<AppState>, Auth(me): Auth, Path(id): Pa
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    crate::sealed::copy_refs(&mut tx, "story", id, new).await?;
     tx.commit().await?;
     let row = load(&state, new).await?.ok_or_else(not_found)?;
     announce(&state, &row, true).await?;
@@ -426,7 +437,8 @@ async fn serve(state: &AppState, id: i64, key: &str, request: Request, poster: b
         return Err(invalid());
     }
     let row = load(state, id).await?.ok_or_else(not_found)?;
-    if matches!(row.state.as_str(), "processing" | "failed") {
+    // Sealed stories have no file here: their encrypted files are blobs.
+    if matches!(row.state.as_str(), "processing" | "failed") || !row.sealed.is_empty() {
         return Err(not_found());
     }
     if live && !(row.state == "live" && row.expires_at > now_ms()) {
@@ -485,7 +497,8 @@ pub async fn expire(state: &AppState, now: i64) -> Result<()> {
             .execute(&mut *tx)
             .await?
             .rows_affected();
-        if moved > 0 && state.has_worker() {
+        // Sealed stories cannot be compressed by the server.
+        if moved > 0 && state.has_worker() && row.sealed.is_empty() {
             sqlx::query("INSERT INTO story_jobs (story_id, kind, created_at) VALUES (?, 'archive', ?)")
                 .bind(row.id)
                 .bind(now)

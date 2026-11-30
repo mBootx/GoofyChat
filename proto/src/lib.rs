@@ -296,6 +296,9 @@ pub struct Note {
     pub video: Option<Media>,
     pub created_at: i64,
     pub expires_at: i64,
+    /// E2EE: the note sealed with its author's audience key; the fields above are empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<String>,
 }
 
 /// An entry of `GET /api/notes`: the caller's own note (if any) and friends' live notes.
@@ -371,6 +374,9 @@ pub struct User {
     /// 0.6.0: `#rrggbb` accent colour for the avatar frame.
     #[serde(default)]
     pub avatar_frame_color: String,
+    /// The user's own frame when `avatar_frame` is "custom".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_frame_custom: Option<CustomFrame>,
     /// 0.6.0: avatar clip shape id (see [`AVATAR_SHAPES`]).
     #[serde(default)]
     pub avatar_shape: String,
@@ -387,10 +393,144 @@ pub struct User {
 
 // ---- 0.6.0: profile customization & guestbook ----
 
-pub const NAME_EFFECTS: [&str; 8] = ["", "gradient", "shimmer", "neon", "rainbow", "glitch", "fire", "wave"];
-pub const AVATAR_FRAMES: [&str; 9] = ["", "neon-spin", "rainbow", "fire", "glitch", "sparkle", "pixel", "cyber", "gold"];
+pub const NAME_EFFECTS: [&str; 10] =
+    ["", "gradient", "shimmer", "neon", "rainbow", "glitch", "fire", "wave", "aurora", "chrome"];
+/// "custom": the user's own frame, [`CustomFrame`].
+pub const AVATAR_FRAMES: [&str; 14] = [
+    "", "neon-spin", "rainbow", "fire", "glitch", "sparkle", "pixel", "cyber", "gold", "aurora", "ice", "love",
+    "galaxy", "custom",
+];
 pub const AVATAR_SHAPES: [&str; 5] = ["circle", "squircle", "hexagon", "diamond", "star"];
-pub const PARTICLE_TYPES: [&str; 8] = ["", "snow", "embers", "stars", "matrix", "sakura", "confetti", "sparkles"];
+/// "custom": the user's own particles, [`CustomParticles`].
+pub const PARTICLE_TYPES: [&str; 13] = [
+    "", "snow", "embers", "stars", "matrix", "sakura", "confetti", "sparkles", "hearts", "bubbles", "fireflies",
+    "rain", "custom",
+];
+
+/// A particle effect designed by the user (`particles == "custom"`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct CustomParticles {
+    /// One of [`CustomParticles::SHAPES`]; "emoji" draws `emoji`.
+    pub shape: String,
+    /// One or two emoji (at most 16 bytes).
+    pub emoji: String,
+    /// 1 to 3 colors (hex); empty: a rainbow.
+    pub colors: Vec<String>,
+    /// 5 to 80.
+    pub count: u8,
+    /// Pixels, 2 to 28.
+    pub size: f32,
+    /// 0.1 to 4.
+    pub speed: f32,
+    /// One of [`CustomParticles::DIRECTIONS`].
+    pub direction: String,
+    pub spin: bool,
+    pub wobble: bool,
+    pub twinkle: bool,
+    pub glow: bool,
+}
+
+impl CustomParticles {
+    pub const SHAPES: [&'static str; 7] = ["dot", "star", "heart", "square", "ring", "line", "emoji"];
+    pub const DIRECTIONS: [&'static str; 7] = ["down", "up", "left", "right", "float", "burst", "swirl"];
+
+    fn validate(&mut self) -> Result<(), &'static str> {
+        if !Self::SHAPES.contains(&self.shape.as_str()) || !Self::DIRECTIONS.contains(&self.direction.as_str()) {
+            return Err("Particules perso invalides.");
+        }
+        self.emoji = self.emoji.trim().to_string();
+        if self.emoji.len() > 16 || (self.shape == "emoji" && self.emoji.is_empty()) {
+            return Err("Emoji de particule invalide.");
+        }
+        valid_colors(&mut self.colors)?;
+        if !(5..=80).contains(&self.count)
+            || !(2.0..=28.0).contains(&self.size)
+            || !(0.1..=4.0).contains(&self.speed)
+        {
+            return Err("Particules perso invalides.");
+        }
+        Ok(())
+    }
+}
+
+impl Default for CustomParticles {
+    fn default() -> Self {
+        CustomParticles {
+            shape: "heart".into(),
+            emoji: String::new(),
+            colors: vec!["#ff5fa2".into(), "#ffd166".into()],
+            count: 28,
+            size: 8.0,
+            speed: 1.0,
+            direction: "up".into(),
+            spin: false,
+            wobble: true,
+            twinkle: false,
+            glow: true,
+        }
+    }
+}
+
+/// An avatar frame designed by the user (`avatar_frame == "custom"`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct CustomFrame {
+    /// One of [`CustomFrame::STYLES`].
+    pub style: String,
+    /// 1 to 3 colors (hex).
+    pub colors: Vec<String>,
+    /// Ring width in pixels, 2 to 8.
+    pub width: u8,
+    /// One of [`CustomFrame::ANIMATIONS`].
+    pub animation: String,
+    /// Seconds per cycle, 0.5 to 10.
+    pub speed: f32,
+    /// Glow radius in pixels, 0 to 24.
+    pub glow: u8,
+}
+
+impl CustomFrame {
+    pub const STYLES: [&'static str; 6] = ["solid", "dashed", "dotted", "double", "gradient", "conic"];
+    pub const ANIMATIONS: [&'static str; 7] = ["none", "spin", "pulse", "breathe", "blink", "wobble", "hue"];
+
+    fn validate(&mut self) -> Result<(), &'static str> {
+        if !Self::STYLES.contains(&self.style.as_str()) || !Self::ANIMATIONS.contains(&self.animation.as_str()) {
+            return Err("Cadre perso invalide.");
+        }
+        valid_colors(&mut self.colors)?;
+        if self.colors.is_empty() || !(2..=8).contains(&self.width) || !(0.5..=10.0).contains(&self.speed) || self.glow > 24 {
+            return Err("Cadre perso invalide.");
+        }
+        Ok(())
+    }
+}
+
+impl Default for CustomFrame {
+    fn default() -> Self {
+        CustomFrame {
+            style: "conic".into(),
+            colors: vec!["#7c3aed".into(), "#06b6d4".into(), "#f472b6".into()],
+            width: 3,
+            animation: "spin".into(),
+            speed: 3.0,
+            glow: 10,
+        }
+    }
+}
+
+fn valid_colors(colors: &mut Vec<String>) -> Result<(), &'static str> {
+    if colors.len() > 3 {
+        return Err("Trois couleurs au plus.");
+    }
+    for c in colors.iter_mut() {
+        *c = c.trim().to_ascii_lowercase();
+        if c.is_empty() || !valid_hex_opt(c) {
+            return Err("Couleur hexadécimale invalide.");
+        }
+    }
+    Ok(())
+}
 pub const CARD_STYLES: [&str; 6] = ["default", "glass", "crt", "retro90s", "brutalist", "wireframe"];
 pub const BANNER_EFFECTS: [&str; 6] = ["none", "fade", "blur", "scanlines", "tilt", "duotone"];
 
@@ -487,6 +627,9 @@ pub struct ProfileCustom {
     pub links: Vec<ProfileLink>,
     // 10. Guestbook toggle
     pub guestbook_enabled: bool,
+    // 11. Own designs, used when `particles` / `avatar_frame` is "custom".
+    pub custom_particles: Option<CustomParticles>,
+    pub custom_frame: Option<CustomFrame>,
 }
 
 impl Default for ProfileCustom {
@@ -518,6 +661,8 @@ impl Default for ProfileCustom {
             badges: vec![],
             links: vec![],
             guestbook_enabled: true,
+            custom_particles: None,
+            custom_frame: None,
         }
     }
 }
@@ -557,6 +702,18 @@ impl ProfileCustom {
         }
         if !PARTICLE_TYPES.contains(&self.particles.as_str()) {
             return Err("Effet de particules inconnu.");
+        }
+        if let Some(p) = &mut self.custom_particles {
+            p.validate()?;
+        }
+        if let Some(f) = &mut self.custom_frame {
+            f.validate()?;
+        }
+        if self.particles == "custom" && self.custom_particles.is_none() {
+            return Err("Particules perso manquantes.");
+        }
+        if self.avatar_frame == "custom" && self.custom_frame.is_none() {
+            return Err("Cadre perso manquant.");
         }
         if self.card_style.is_empty() {
             self.card_style = "default".into();
@@ -636,6 +793,9 @@ pub struct GuestbookEntry {
     #[serde(default)]
     pub sticker_media: Option<String>,
     pub created_at: i64,
+    /// E2EE: the entry sealed with the profile owner's audience key (friends only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -743,6 +903,10 @@ pub struct UserProfile {
     /// 0.6.0: profile customization (card theme, effects, anthem, scrapbook, links, badges).
     #[serde(default)]
     pub custom: ProfileCustom,
+    /// E2EE: the private profile sealed with the user's audience key (to friends and to
+    /// oneself). Once set, `bio`, `banner` and `custom` stay empty on the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<String>,
 }
 
 /// An entry of `GET /api/friends`.
@@ -754,6 +918,9 @@ pub struct Friend {
     pub online: bool,
     /// The one-to-one conversation with this friend, if it exists.
     pub direct_id: Option<i64>,
+    /// E2EE: the friend's sealed private profile (name effects, frame... live inside).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_profile: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -852,6 +1019,41 @@ pub struct Track {
     /// Signed by the server: grants `GET /api/music/{id}/stream?k=` and `/cover?k=`
     /// without a bearer header, so `<audio>` and `<img>` can use them.
     pub key: String,
+}
+
+/// A song found by the Downtify downloader (`GET /api/downtify/search?q=`): not in the
+/// library yet.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct DowntifySong {
+    /// YouTube Music / Spotify page of the song, given back to download it.
+    pub url: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    /// Seconds.
+    pub duration: i64,
+    /// Cover picture on the music service (shown as is, may be empty).
+    pub cover_url: String,
+}
+
+/// `POST /api/downtify/download`: downloads a song into the goofysound library.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct DowntifyDownload {
+    pub url: String,
+    pub title: String,
+    pub artist: String,
+}
+
+/// A download in progress (`GET /api/downtify/jobs/{id}`, poll every few seconds).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct DowntifyJob {
+    pub id: String,
+    /// "pending", "done" (then `track` is the song in the library) or "failed".
+    pub state: String,
+    #[serde(default)]
+    pub track: Option<Track>,
+    #[serde(default)]
+    pub error: String,
 }
 
 /// What a member is listening to right now.
@@ -1023,6 +1225,9 @@ pub struct Message {
     /// reacted to, pinned or deleted, and never notifies.
     #[serde(default)]
     pub system: Option<SystemEvent>,
+    /// E2EE migration: re-encrypted from pre-0.7.0 plaintext history ("importé").
+    #[serde(default)]
+    pub imported: bool,
 }
 
 /// 0.7.0: what a system line in a conversation says.
@@ -1093,6 +1298,23 @@ pub struct Conversation {
     /// 0.7.0: the pinned message, if any (never a deleted or system message).
     #[serde(default)]
     pub pinned: Option<Pinned>,
+    /// E2EE: membership epoch of the conversation secret (0 before the first one).
+    #[serde(default)]
+    pub epoch: u32,
+    /// E2EE: no valid delivery token (new conversation or membership changed): a member
+    /// must post a new epoch (`PUT /api/conversations/{id}/delivery`) before anyone posts.
+    #[serde(default)]
+    pub needs_rotation: bool,
+    /// E2EE: the newest event that is not deleted.
+    #[serde(default)]
+    pub last_event: Option<e2ee::Event>,
+    /// E2EE: counting events after the caller's read mark. The server does not know who
+    /// sent them, so the caller's own events are included: the app subtracts them.
+    #[serde(default)]
+    pub event_unread: i64,
+    /// E2EE: read marks on events (`message_id` is an event id).
+    #[serde(default)]
+    pub event_reads: Vec<ReadMark>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1128,6 +1350,10 @@ pub struct NewMessage {
     /// [`REACTIONS`] and nothing else may be attached.
     #[serde(default)]
     pub note_reaction: bool,
+    /// E2EE: the song itself, put inside the encrypted message by the app (the server
+    /// never learns which song was shared).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<Track>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1214,6 +1440,15 @@ pub struct Story {
     /// 0.5.0: the song playing while the story is shown.
     #[serde(default)]
     pub track: Option<Track>,
+    /// E2EE: media, poster, size, layers and song sealed with the author's audience key.
+    /// Such a story is never served by `/media` or `/poster`: its files are blobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<String>,
+    /// Filled by the app from `sealed`: the story file and the video poster (`e:` ids).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<Media>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poster: Option<Media>,
 }
 
 /// One author's live stories, oldest first.
@@ -1321,14 +1556,30 @@ pub struct CallSignal {
     /// SDP or ICE candidate, opaque to the server.
     #[serde(default)]
     pub payload: serde_json::Value,
+    /// Group calls: the one participant an offer, answer or ICE candidate is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<i64>,
+    /// Set by the server on every signal of a group conversation's call (a mesh: each
+    /// participant has one connection with each other participant).
+    #[serde(default)]
+    pub group: bool,
 }
+
+/// Most people in one group call: every participant sends their audio and video to
+/// every other one.
+pub const GROUP_CALL_MAX: usize = 8;
 
 /// Sent by a client over the WebSocket.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientEvent {
-    /// Must be the first frame.
-    Auth { token: String },
+    /// Must be the first frame. `version`: the app version (E2EE releases refuse older
+    /// apps, see [`e2ee::VERSION_HEADER`]).
+    Auth {
+        token: String,
+        #[serde(default)]
+        version: String,
+    },
     Call { signal: CallSignal },
     Typing { conversation_id: i64 },
     Ping,
@@ -1376,9 +1627,506 @@ pub enum ServerEvent {
     NoteGone { user_id: i64 },
     /// 0.5.0: the recipient's sticker library changed on another device: reload `/api/stickers`.
     Stickers,
+    /// E2EE: an encrypted event was posted (to every member, its sender included: the
+    /// server does not know who sent it).
+    Event { event: e2ee::Event },
+    /// E2EE: an event was deleted by whoever held its delete secret.
+    EventDeleted { conversation_id: i64, id: i64 },
+    /// E2EE: a member's read mark on events moved.
+    EventsRead { conversation_id: i64, mark: ReadMark },
+    /// E2EE: new to-device messages for one of the recipient's devices: fetch them.
+    ToDevice,
+    /// E2EE: the devices or the master key of `user_id` changed: reload their keys.
+    Devices { user_id: i64 },
+    /// E2EE: the delivery token of a conversation was revoked (membership changed): a
+    /// member must post a new epoch and send the new secret to every member device.
+    Rotate { conversation_id: i64 },
+    /// E2EE: an existing device approved a pending device-link request of this account.
+    DeviceLink,
+    /// E2EE: this app version is too old for the server; the socket closes after this.
+    Outdated,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ApiError {
     pub error: String,
+}
+
+/// End-to-end encryption API (`docs/plan-e2ee.md`). The server stores and routes what
+/// the app's `crypto` crate produces; it never reads it. Keys, signatures and blobs are
+/// unpadded standard base64.
+pub mod e2ee {
+    use serde::{Deserialize, Serialize};
+
+    /// Request header: the app version (`major.minor.patch`). Requests with a session or a
+    /// delivery token, and sign-in, are refused with 426 when it is older than the
+    /// server's `MIN_APP_VERSION`.
+    pub const VERSION_HEADER: &str = "x-app-version";
+    /// Request header of `POST /api/conversations/{id}/events`, instead of a session.
+    pub const DELIVERY_HEADER: &str = "x-delivery-token";
+    /// Request header of `DELETE /api/conversations/{id}/events/{event}`.
+    pub const DELETE_HEADER: &str = "x-delete-secret";
+
+    pub mod limits {
+        /// Devices per account.
+        pub const DEVICES: usize = 10;
+        /// One-time keys stored per device.
+        pub const ONE_TIME_KEYS: usize = 100;
+        /// Base64 length of one event blob.
+        pub const EVENT_BYTES: usize = 256 * 1024;
+        /// Blobs one event may reference.
+        pub const EVENT_REFS: usize = 50;
+        /// JSON length of one to-device envelope.
+        pub const TO_DEVICE_BYTES: usize = 64 * 1024;
+        /// Messages per `POST /api/to-device`, and per fetch.
+        pub const TO_DEVICE_BATCH: usize = 100;
+        /// Undelivered to-device messages are dropped after this.
+        pub const TO_DEVICE_TTL_MS: i64 = 30 * 24 * 3600 * 1000;
+        /// Base64 length of the key backup.
+        pub const BACKUP_BYTES: usize = 8 * 1024 * 1024;
+        /// Base64 length of the account data blob.
+        pub const ACCOUNT_DATA_BYTES: usize = 1024 * 1024;
+        /// Blobs the account data may reference (sticker library...).
+        pub const ACCOUNT_REFS: usize = 1000;
+        /// Base64 length of a sealed profile, note, story or guestbook entry.
+        pub const SEALED_BYTES: usize = 512 * 1024;
+        /// Blobs one of them may reference.
+        pub const SEALED_REFS: usize = 50;
+        /// Lifetime of a pending device-link code (5 minutes).
+        pub const DEVICE_LINK_TTL_MS: i64 = 5 * 60 * 1000;
+        /// Base64 length of a device-link request (keys + OTK).
+        pub const DEVICE_LINK_REQ_BYTES: usize = 16 * 1024;
+        /// Grace window before remaining pre-0.7.0 plaintext is automatically wiped (30 days).
+        pub const LEGACY_CUTOVER_MS: i64 = 30 * 24 * 3600 * 1000;
+        /// Messages imported per `POST /api/legacy/conversations/{id}/import` batch.
+        pub const LEGACY_IMPORT_BATCH: usize = 50;
+        /// Lease time for `POST /api/legacy/conversations/{id}/claim` (5 minutes).
+        pub const LEGACY_CLAIM_TTL_MS: i64 = 5 * 60 * 1000;
+    }
+
+    /// Shape of an encrypted file as `crypto::media` writes it, so the server can refuse
+    /// anything else: `"GCM1"`, a 16-byte prefix, then whole sealed chunks.
+    pub mod blob {
+        pub const MAGIC: &[u8; 4] = b"GCM1";
+        pub const HEADER: u64 = 20;
+        pub const SEALED_CHUNK: u64 = 64 * 1024 + 16;
+
+        pub fn valid_len(len: u64) -> bool {
+            len > HEADER && (len - HEADER) % SEALED_CHUNK == 0
+        }
+    }
+
+    /// A device's public keys, signed by the device and by its user's master key. Same
+    /// JSON as `crypto::identity::SignedDevice`.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct DeviceKeys {
+        pub user_id: i64,
+        pub device_id: String,
+        pub curve25519: String,
+        pub ed25519: String,
+        pub device_signature: String,
+        pub master_signature: String,
+    }
+
+    /// Same JSON as `crypto::olm::SignedOneTimeKey`.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct OneTimeKey {
+        pub key_id: String,
+        pub key: String,
+        pub signature: String,
+    }
+
+    /// `PUT /api/keys/master`: the caller's master signing key (public part). Set once;
+    /// `replace` starts over after a lost passphrase: every device, one-time key and the
+    /// key backup of the account are deleted, and friends see a key change.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct MasterKey {
+        pub public_key: String,
+        #[serde(default)]
+        pub replace: bool,
+        /// The account password, required with `replace`.
+        #[serde(default)]
+        pub password: String,
+    }
+
+    /// `POST /api/keys/devices`: publishes the device of the calling session (the session
+    /// is bound to it from now on) with its first keys.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct NewDevice {
+        pub device: DeviceKeys,
+        /// Shown in "Appareils", e.g. "Android", "Windows".
+        #[serde(default)]
+        pub name: String,
+        #[serde(default)]
+        pub one_time_keys: Vec<OneTimeKey>,
+        #[serde(default)]
+        pub fallback_key: Option<OneTimeKey>,
+    }
+
+    /// `GET /api/keys/devices`: the caller's devices.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct OwnDevice {
+        pub keys: DeviceKeys,
+        pub name: String,
+        pub created_at: i64,
+        /// Last fetch of its to-device messages.
+        pub last_seen: i64,
+        /// The device of the calling session.
+        pub current: bool,
+    }
+
+    /// `PUT /api/keys/devices/{device_id}`: renames one of the caller's devices.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct RenameDevice {
+        pub name: String,
+    }
+
+    /// `POST /api/keys/link`: a new device waiting to be linked by QR or 6-word code.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct NewDeviceLink {
+        pub code_hash: String,
+        pub request: String,
+    }
+
+    /// `GET /api/keys/link/{code_hash}`.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct DeviceLink {
+        pub request: String,
+        #[serde(default)]
+        pub answer: Option<String>,
+    }
+
+    /// `PUT /api/keys/link/{code_hash}`: an existing device approves the link.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct ApproveDeviceLink {
+        pub answer: String,
+    }
+
+    /// `GET /api/users/{id}/keys`: for the user, their friends and people sharing a
+    /// conversation with them. Apps check every device against the master key they
+    /// pinned for this user, never against this one alone.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+    pub struct UserKeys {
+        pub user_id: i64,
+        pub master_key: Option<String>,
+        pub devices: Vec<DeviceKeys>,
+    }
+
+    /// `POST /api/keys/one-time`: more keys for the calling session's device.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+    pub struct UploadKeys {
+        #[serde(default)]
+        pub one_time_keys: Vec<OneTimeKey>,
+        /// Replaces the fallback key, handed out when no one-time key is left.
+        #[serde(default)]
+        pub fallback_key: Option<OneTimeKey>,
+    }
+
+    /// One-time keys the server holds for the calling session's device.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+    pub struct KeyCount {
+        pub one_time_keys: i64,
+        pub has_fallback: bool,
+    }
+
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct DeviceRef {
+        pub user_id: i64,
+        pub device_id: String,
+    }
+
+    /// `POST /api/keys/claim`: one key per device, to open Olm sessions.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct Claim {
+        pub devices: Vec<DeviceRef>,
+    }
+
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct ClaimedKey {
+        pub user_id: i64,
+        pub device_id: String,
+        /// None when the device has no key left at all.
+        pub key: Option<OneTimeKey>,
+        /// `key` is the device's fallback key (reused until the device replaces it).
+        pub fallback: bool,
+    }
+
+    /// An Olm message for one device. Same JSON as `crypto::olm::Envelope`.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct Envelope {
+        pub sender_key: String,
+        pub kind: u8,
+        pub body: String,
+    }
+
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct OutgoingToDevice {
+        pub user_id: i64,
+        pub device_id: String,
+        pub envelope: Envelope,
+    }
+
+    /// `POST /api/to-device`, from the calling session's device.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct SendToDevice {
+        pub messages: Vec<OutgoingToDevice>,
+    }
+
+    /// `GET /api/to-device?after=`: messages for the calling session's device, oldest
+    /// first. `after` acknowledges (deletes) every message up to that id.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct ToDeviceMessage {
+        pub id: i64,
+        pub sender_user: i64,
+        pub sender_device: String,
+        pub envelope: Envelope,
+        pub created_at: i64,
+    }
+
+    /// `GET /api/keys/backup` (404 when there is none).
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct KeyBackup {
+        /// `crypto::backup::WrappedKey`: the backup key wrapped by the passphrase.
+        pub wrapped: serde_json::Value,
+        /// `crypto::backup::seal_backup` output.
+        pub backup: String,
+        pub version: i64,
+        pub updated_at: i64,
+    }
+
+    /// `PUT /api/keys/backup`: replaces the backup if `expected_version` is the current
+    /// version (0 for none); 409 otherwise (another device saved first: merge and retry).
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct PutKeyBackup {
+        pub wrapped: serde_json::Value,
+        pub backup: String,
+        pub expected_version: i64,
+    }
+
+    /// `GET /api/keys/account-data` (404 when there is none): the sticker library and
+    /// synced settings, sealed by the app.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct AccountData {
+        pub data: String,
+        pub version: i64,
+        pub updated_at: i64,
+    }
+
+    /// `PUT /api/keys/account-data`, same versioning as the backup. `refs`: the blobs it
+    /// uses, kept on the server as long as the account data names them.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct PutAccountData {
+        pub data: String,
+        pub expected_version: i64,
+        #[serde(default)]
+        pub refs: Vec<String>,
+    }
+
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct Versioned {
+        pub version: i64,
+    }
+
+    /// `POST /api/blobs` (raw body, an encrypted file): its id. Blobs are read by their
+    /// unguessable id (`GET /api/blobs/{id}`, Range supported), like media.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct Blob {
+        pub id: String,
+        pub size: i64,
+    }
+
+    /// `PUT /api/conversations/{id}/delivery`: a member starts epoch `epoch` (exactly the
+    /// current one + 1) with the hash of its delivery token. 409 when someone else did
+    /// first: use their secret (it arrives over Olm).
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct SetDelivery {
+        pub epoch: u32,
+        /// `crypto::group::ConversationSecret::delivery_hash`: SHA-256, lowercase hex.
+        pub delivery_hash: String,
+    }
+
+    /// `POST /api/conversations/{id}/events` with [`DELIVERY_HEADER`] and no session.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+    pub struct NewEvent {
+        /// `ConversationSecret::seal` output; its first 4 bytes are the current epoch.
+        pub blob: String,
+        /// SHA-256 (lowercase hex) of a secret the sender keeps to delete the event.
+        #[serde(default)]
+        pub delete_hash: Option<String>,
+        /// Blobs the event uses (kept while it exists, deleted with it).
+        #[serde(default)]
+        pub refs: Vec<String>,
+        /// Counts as unread and notifies (a message); false for reactions, edits, pins.
+        #[serde(default)]
+        pub counts: bool,
+    }
+
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct PostedEvent {
+        pub id: i64,
+        pub created_at: i64,
+    }
+
+    /// An encrypted event of a conversation. No sender: it is inside the blob.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct Event {
+        pub id: i64,
+        pub conversation_id: i64,
+        pub created_at: i64,
+        /// Empty once deleted.
+        pub blob: String,
+        pub counts: bool,
+        pub deleted: bool,
+    }
+
+    /// `POST /api/conversations/{id}/events/read`.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct ReadEvents {
+        pub up_to: i64,
+    }
+
+    /// `GET /api/keys/audience`: the caller's audience key epoch (0 before the first).
+    /// `needs_rotation`: a friendship ended or someone was blocked since that epoch: seal
+    /// nothing more with it.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+    pub struct AudienceState {
+        pub epoch: u32,
+        pub needs_rotation: bool,
+    }
+
+    /// `PUT /api/keys/audience`: a device of the caller starts epoch `epoch` (exactly the
+    /// current one + 1). 409 when another device did first: its key arrives over Olm.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct SetAudience {
+        pub epoch: u32,
+    }
+
+    /// Something sealed with the author's audience key (`crypto::audience`): the private
+    /// profile (`PUT /api/me/sealed`), a note (`PUT /api/notes/sealed`), a story
+    /// (`POST /api/stories/sealed`) or a guestbook entry
+    /// (`POST /api/users/{id}/guestbook/sealed`, sealed with the profile owner's key).
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+    pub struct Sealed {
+        /// Base64; its first 4 bytes are the audience epoch.
+        pub blob: String,
+        /// The encrypted files it uses (kept while it exists).
+        #[serde(default)]
+        pub refs: Vec<String>,
+        /// Profile only: whether friends may write in the guestbook (the server enforces it).
+        #[serde(default)]
+        pub guestbook_open: bool,
+    }
+
+    /// `GET /api/legacy/status`: pre-0.7.0 plaintext items waiting for this user's app to
+    /// encrypt and re-upload before the 30-day automatic wipe (`cutoff_at`, unix ms).
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+    pub struct LegacyStatus {
+        /// Conversation ids of the caller that still have unmigrated plaintext messages.
+        pub conversations: Vec<i64>,
+        /// Own profile still has unsealed private fields (`bio`, `banner`, fonts or `custom`).
+        pub has_profile: bool,
+        /// Own live note is still plaintext.
+        pub has_note: bool,
+        /// Legacy stickers in `GET /api/stickers`.
+        pub stickers: usize,
+        /// Own live or archived stories that are still plaintext.
+        pub stories: Vec<crate::Story>,
+        /// Plaintext guestbook entries written on the caller's own profile wall.
+        pub guestbook: Vec<crate::GuestbookEntry>,
+        /// Unix ms when the server will wipe all remaining plaintext automatically.
+        pub cutoff_at: i64,
+    }
+
+    /// `POST /api/legacy/conversations/{id}/claim`.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct ClaimLegacy {
+        pub claimed: bool,
+    }
+
+    /// Legacy pin of a conversation before migration, returned with the first page.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct LegacyPin {
+        pub message_id: i64,
+        pub by: i64,
+        pub at: i64,
+    }
+
+    /// `GET /api/legacy/conversations/{id}/messages?after=`: chronological page of
+    /// plaintext messages (`system` lines excluded; those stay as membership lines).
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+    pub struct LegacyMessages {
+        pub messages: Vec<crate::Message>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub pinned: Option<LegacyPin>,
+    }
+
+    /// One re-encrypted legacy event inside [`ImportLegacy`].
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct ImportedEvent {
+        pub created_at: i64,
+        pub blob: String,
+        #[serde(default)]
+        pub refs: Vec<String>,
+    }
+
+    /// `POST /api/legacy/conversations/{id}/import`: uploads a batch of re-encrypted events
+    /// (`counts = false`) and optionally finishes the conversation's migration (`done`),
+    /// wiping its plaintext messages and files.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+    pub struct ImportLegacy {
+        #[serde(default)]
+        pub events: Vec<ImportedEvent>,
+        #[serde(default)]
+        pub done: bool,
+    }
+
+    /// Event ids assigned by `POST /api/legacy/conversations/{id}/import`, in input order.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+    pub struct ImportedBatch {
+        pub ids: Vec<i64>,
+    }
+
+    /// `major.minor.patch` as numbers; anything after a `-` or `+` is ignored.
+    pub fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
+        let core = text.trim().split(['-', '+']).next()?;
+        let mut parts = core.split('.').map(|p| p.parse::<u32>().ok());
+        let version = (parts.next()??, parts.next()??, parts.next()??);
+        parts.next().is_none().then_some(version)
+    }
+
+    /// Whether `version` (missing, or unreadable, counts as too old) is below `minimum`.
+    pub fn too_old(minimum: &str, version: Option<&str>) -> bool {
+        match (parse_version(minimum), version.and_then(parse_version)) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some(min), Some(got)) => got < min,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn versions() {
+            assert_eq!(parse_version("0.7.0"), Some((0, 7, 0)));
+            assert_eq!(parse_version(" 1.10.2-beta "), Some((1, 10, 2)));
+            assert_eq!(parse_version("1.2"), None);
+            assert_eq!(parse_version("1.2.3.4"), None);
+            assert!(too_old("0.7.0", Some("0.6.2")));
+            assert!(too_old("0.7.0", None));
+            assert!(too_old("0.7.0", Some("garbage")));
+            assert!(!too_old("0.7.0", Some("0.7.0")));
+            assert!(!too_old("0.7.0", Some("0.10.0")));
+            assert!(!too_old("", Some("0.1.0")), "no minimum");
+        }
+
+        #[test]
+        fn blob_lengths() {
+            assert!(blob::valid_len(20 + 65552));
+            assert!(blob::valid_len(20 + 3 * 65552));
+            assert!(!blob::valid_len(20));
+            assert!(!blob::valid_len(20 + 65551));
+        }
+    }
 }

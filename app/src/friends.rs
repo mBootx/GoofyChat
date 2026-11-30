@@ -22,6 +22,9 @@ pub async fn load(mut ctx: Ctx) {
         Ok(list) => {
             ctx.online.set(list.iter().filter(|f| f.online).map(|f| f.user.id).collect());
             ctx.friends.set(list);
+            // E2EE: their private profiles, and the user's audience keys for new friends.
+            crate::e2ee::learn_friends(ctx);
+            crate::e2ee::share_audience(ctx);
         }
         Err(f) if f.status == 401 => return ctx.fail(f),
         Err(_) => {}
@@ -57,8 +60,12 @@ pub fn on_presence(mut ctx: Ctx, user_id: i64, online: bool) {
 
 /// `ServerEvent::UserChanged`: replaces the user wherever the app keeps a copy.
 pub fn on_user_changed(mut ctx: Ctx, user: User) {
+    // The private profile may have changed too: fetch it again.
     if user.id == ctx.my_id() {
         ctx.set_user(user.clone());
+        spawn_forever(async move { crate::e2ee::learn_own(ctx).await });
+    } else if ctx.friends.peek().iter().any(|f| f.user.id == user.id) {
+        spawn_forever(async move { load(ctx).await });
     }
     for friend in ctx.friends.write().iter_mut().filter(|f| f.user.id == user.id) {
         friend.user = user.clone();

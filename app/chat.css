@@ -13,6 +13,30 @@
 .bubble .who .name { color: inherit; }
 .bubble .text { white-space: pre-wrap; }
 .bubble .time .edited { margin-right: 6px; font-style: italic; }
+
+/* Groups: others' messages with their photo (end of a run) and their own color
+   (chat/colors.rs sets --member on the bubble; the tint mixes with the theme's bubble). */
+.group-row > .bubble.member-colored:not(.mine) {
+  background: color-mix(in srgb, var(--member) 24%, var(--in-bg, var(--in)));
+  box-shadow: inset 3px 0 0 color-mix(in srgb, var(--member) 75%, transparent), 0 1px 2px #0001;
+}
+.group-row { display: flex; align-items: flex-end; gap: 6px; align-self: flex-start; max-width: 88%; min-width: 0; }
+.group-row > .bubble { max-width: 100%; min-width: 0; }
+.group-avatar { flex: none; width: 30px; height: 30px; padding: 0; border-radius: 50%; display: grid; place-items: center; }
+.group-avatar .avatar { width: 30px; height: 30px; font-size: 12px; }
+.group-avatar.spacer { visibility: hidden; }
+.bubble.member-colored .who { color: color-mix(in srgb, var(--member) 80%, var(--text)); }
+.bubble.member-colored .reaction { border-color: color-mix(in srgb, var(--member) 35%, transparent); }
+.member-color { width: 24px; height: 24px; flex: none; border-radius: 50%; background: var(--member); border: 2px solid var(--surface);
+  box-shadow: 0 0 0 1px var(--line); }
+.person { flex-wrap: wrap; }
+.member-colors { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 0 4px 44px; }
+.member-colors .swatch { width: 26px; height: 26px; border-radius: 50%; background: var(--member); border: 2px solid transparent; position: relative; }
+.member-colors .swatch.on { border-color: var(--text); }
+.member-colors .swatch.custom { background: conic-gradient(red, orange, yellow, lime, cyan, blue, violet, red); display: grid; place-items: center;
+  color: #fff; cursor: pointer; overflow: hidden; }
+.member-colors .swatch.custom svg { width: 13px; height: 13px; filter: drop-shadow(0 0 2px #000a); }
+.member-colors .swatch.custom input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
 .mention { font-weight: 650; border-radius: 6px; padding: 0 2px; background: color-mix(in srgb, currentColor 12%, transparent); }
 .bubble:not(.mine) .mention { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
 .mention.me, .bubble:not(.mine) .mention.me { color: inherit; background: color-mix(in srgb, var(--accent) 30%, transparent); }

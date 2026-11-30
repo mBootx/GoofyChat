@@ -2,6 +2,8 @@
 FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY proto proto
+# Named by the server's dev-dependencies, so Cargo needs it to read the manifest.
+COPY crypto crypto
 COPY server server
 WORKDIR /src/server
 RUN cargo build --release --bin story-worker

@@ -213,6 +213,9 @@ pub fn Settings() -> Element {
                 crate::theme::Appearance {}
                 crate::theme::SoundSettings {}
 
+                crate::e2ee::DevicesSettings {}
+                crate::e2ee::EncryptionSettings {}
+
                 crate::links::LinkedAccounts {}
 
                 if ctx.desktop {

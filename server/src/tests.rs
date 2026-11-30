@@ -37,6 +37,8 @@ async fn app_state_with(invite_code: &str, fake: &str, worker_token: &str) -> st
         navidrome_url: fake.into(),
         filebrowser_url: fake.into(),
         photos_folder: state::DEFAULT_PHOTOS_FOLDER.into(),
+        min_app_version: String::new(),
+        downtify_url: fake.into(),
     };
     state::AppState::new(config).await.unwrap()
 }
@@ -545,6 +547,13 @@ async fn old_databases_are_migrated() {
             .await
             .unwrap();
     assert!(pins.iter().all(|p| p == &(None, None, None)), "old conversations have nothing pinned");
+    // E2EE columns: old conversations wait for their first epoch.
+    let e2ee: Vec<(i64, Option<String>)> =
+        sqlx::query_as("SELECT e2ee_epoch, delivery_hash FROM conversations").fetch_all(&db).await.unwrap();
+    assert!(e2ee.iter().all(|c| c == &(0, None)));
+    let reads: Vec<(i64,)> = sqlx::query_as("SELECT last_read_event FROM members").fetch_all(&db).await.unwrap();
+    assert!(reads.iter().all(|r| r.0 == 0));
+    sqlx::query("SELECT device_id FROM sessions").fetch_all(&db).await.unwrap();
     let story: (String, Option<String>, Option<i64>) =
         sqlx::query_as("SELECT layers, track_id, track_duration FROM stories").fetch_one(&db).await.unwrap();
     assert_eq!(story, (String::new(), None, None), "old stories have no layers and no song");
@@ -597,6 +606,17 @@ async fn fake_services() -> String {
             sub(q).map(|_| ok(json!({"randomSongs": {"song": [s4]}}))).unwrap_or_else(axum::Json)
         }))
         .route("/rest/ping.view", get(|q: Q| async move { sub(q).map(|_| ok(json!({}))).unwrap_or_else(axum::Json) }))
+        // Downtify.
+        .route("/api/songs/search", get(|Query(q): Q| async move {
+            let query = q.get("query").cloned().unwrap_or_default();
+            axum::Json(json!([
+                {"song_id": "x1", "name": "Song", "artists": ["Artist", "Guest"], "album_name": "Album",
+                 "cover_url": "https://img.test/c.jpg", "duration": 213, "url": "https://music.youtube.com/watch?v=x1",
+                 "query": query},
+                {"song_id": "x2", "name": "Bad", "artists": ["X"], "url": "javascript:alert(1)"},
+            ]))
+        }))
+        .route("/api/download/url", post(|| async { axum::Json(json!({"ok": true})) }))
         .route("/rest/search3.view", get(move |q: Q| async move {
             sub(q).map(|_| ok(json!({"searchResult3": {"song": [s1]}}))).unwrap_or_else(axum::Json)
         }))
@@ -752,6 +772,189 @@ async fn goofysound_links_music_and_activity() {
     assert_eq!(seen, json!([]));
     // Nobody linked any more: shared songs stop playing.
     assert_eq!(get_raw(&app, &format!("/api/music/s1/stream?k={key}")).await.0, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn downtify_search_and_download() {
+    let state = app_state("", &fake_services().await).await;
+    let app = api::router(state.clone());
+    let (alice, _) = account(&app, "alice").await;
+    let (bob, _) = account(&app, "bob").await;
+
+    assert_eq!(call(&app, "GET", "/api/downtify/search?q=song", &alice, Value::Null).await.0, StatusCode::FORBIDDEN, "goofysound not linked");
+    let right = json!({"username": "alice", "password": "pw"});
+    assert_eq!(call(&app, "POST", "/api/links/navidrome", &alice, right).await.0, StatusCode::OK);
+
+    let (status, found) = call(&app, "GET", "/api/downtify/search?q=song", &alice, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(found.as_array().unwrap().len(), 1, "unsafe urls are dropped: {found}");
+    assert_eq!((&found[0]["title"], &found[0]["artist"]), (&json!("Song"), &json!("Artist, Guest")));
+
+    let bad = json!({"url": "https://evil.test/x", "title": "Song", "artist": "Artist"});
+    assert_eq!(call(&app, "POST", "/api/downtify/download", &alice, bad).await.0, StatusCode::BAD_REQUEST);
+    let body = json!({"url": found[0]["url"], "title": "Song", "artist": "Artist, Guest"});
+    let (status, job) = call(&app, "POST", "/api/downtify/download", &alice, body).await;
+    assert_eq!((status, &job["state"]), (StatusCode::OK, &json!("pending")));
+    let path = format!("/api/downtify/jobs/{}", job["id"].as_str().unwrap());
+    assert_eq!(call(&app, "GET", &path, &bob, Value::Null).await.0, StatusCode::NOT_FOUND, "someone else's job");
+    let mut done = Value::Null;
+    for _ in 0..50 {
+        done = call(&app, "GET", &path, &alice, Value::Null).await.1;
+        if done["state"] != "pending" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // The fake library already has "Song" by "Artist": it is found without waiting.
+    assert_eq!((&done["state"], &done["track"]["id"]), (&json!("done"), &json!("s1")), "{done}");
+}
+
+/// The call signals (action, sender, `to`) received since the last look.
+fn calls_seen(rx: &mut tokio::sync::mpsc::Receiver<proto::ServerEvent>) -> Vec<(proto::CallAction, i64, String)> {
+    drain(rx)
+        .into_iter()
+        .filter_map(|e| match e {
+            proto::ServerEvent::Call { from, signal } => {
+                assert!(signal.group, "group signals are marked");
+                Some((signal.action, from.id, signal.call_id))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn group_calls_are_a_mesh() {
+    use proto::{CallAction as A, CallSignal};
+    let state = app_state("", "").await;
+    let app = api::router(state.clone());
+    let (alice, alice_id) = account(&app, "alice").await;
+    let (bob, bob_id) = account(&app, "bob").await;
+    let (eve, eve_id) = account(&app, "eve").await;
+    let (dan, dan_id) = account(&app, "dan").await;
+    befriend(&app, &alice, alice_id, &bob, "bob").await;
+    befriend(&app, &alice, alice_id, &eve, "eve").await;
+    befriend(&app, &alice, alice_id, &dan, "dan").await;
+    let (status, group) =
+        call(&app, "POST", "/api/conversations", &alice, json!({"member_ids": [bob_id, eve_id, dan_id], "name": "Club"})).await;
+    assert_eq!(status, StatusCode::OK);
+    let conv = group["id"].as_i64().unwrap();
+    let user = |token: String| {
+        let state = state.clone();
+        async move { crate::auth::user_for_token(&state, &token).await.unwrap() }
+    };
+    let (a, b, e, d) = (user(alice).await, user(bob).await, user(eve).await, user(dan).await);
+    let mut rx: Vec<_> = [alice_id, bob_id, eve_id, dan_id].iter().map(|&id| listen(&state, id)).collect();
+    let sig = |id: &str, action, to: Option<i64>| CallSignal {
+        call_id: id.into(), conversation_id: conv, action, video: false, payload: Value::Null, to, group: false,
+    };
+    let mut seen = |i: usize| calls_seen(&mut rx[i]);
+
+    // Alice starts: everyone else rings.
+    crate::ws::relay(&state, &a, sig("c1", A::Invite, None)).await;
+    assert!(seen(0).is_empty());
+    for i in 1..4 {
+        assert_eq!(seen(i), vec![(A::Invite, alice_id, "c1".to_string())]);
+    }
+    // Calling again while a call is on: Bob is told to join that one.
+    crate::ws::relay(&state, &b, sig("c2", A::Invite, None)).await;
+    assert_eq!(seen(1), vec![(A::Invite, bob_id, "c1".to_string())]);
+    assert!(seen(0).is_empty() && seen(2).is_empty());
+
+    // Joining: the ones already in hear of it (and offer), the joiner's devices too.
+    crate::ws::relay(&state, &b, sig("c1", A::Accept, None)).await;
+    assert_eq!(seen(0), vec![(A::Accept, bob_id, "c1".to_string())]);
+    assert_eq!(seen(1).len(), 1);
+    crate::ws::relay(&state, &e, sig("c1", A::Accept, None)).await;
+    assert_eq!(seen(0).len(), 1);
+    assert_eq!(seen(1), vec![(A::Accept, eve_id, "c1".to_string())]);
+    seen(2);
+
+    // Plaintext SDP offers, answers, ICE candidates and screen ids are never relayed by the
+    // server (E2EE step 5: they travel end-to-end as Olm to-device messages).
+    crate::ws::relay(&state, &a, sig("c1", A::Offer, Some(eve_id))).await;
+    crate::ws::relay(&state, &e, sig("c1", A::Answer, Some(alice_id))).await;
+    crate::ws::relay(&state, &a, sig("c1", A::Ice, Some(eve_id))).await;
+    crate::ws::relay(&state, &a, sig("c1", A::Screen, Some(eve_id))).await;
+    assert!(seen(0).is_empty() && seen(1).is_empty() && seen(2).is_empty() && seen(3).is_empty());
+
+    // A refusal stays on the user's own devices.
+    crate::ws::relay(&state, &d, sig("c1", A::Reject, None)).await;
+    assert_eq!(seen(3).len(), 1);
+    assert!(seen(0).is_empty());
+
+    // Leaving: the others hear of it; the last one out stops the ringing everywhere.
+    crate::ws::relay(&state, &b, sig("c1", A::Hangup, None)).await;
+    assert_eq!(seen(0), vec![(A::Hangup, bob_id, "c1".to_string())]);
+    assert_eq!(seen(2).len(), 1);
+    assert!(seen(3).is_empty());
+    crate::ws::relay(&state, &a, sig("c1", A::Hangup, None)).await;
+    assert_eq!(seen(2).len(), 1);
+    crate::ws::relay(&state, &e, sig("c1", A::Hangup, None)).await;
+    for i in [0, 1, 3] {
+        assert_eq!(seen(i), vec![(A::Hangup, eve_id, "c1".to_string())]);
+    }
+    assert!(state.group_calls.lock().unwrap().is_empty());
+
+    // Joining an ended call says so.
+    crate::ws::relay(&state, &d, sig("c1", A::Accept, None)).await;
+    assert_eq!(seen(3), vec![(A::Hangup, dan_id, "c1".to_string())]);
+
+    // A full call refuses newcomers.
+    crate::ws::relay(&state, &a, sig("c3", A::Invite, None)).await;
+    state.group_calls.lock().unwrap().get_mut(&conv).unwrap().participants.extend(1000..1007);
+    for i in 0..4 {
+        seen(i);
+    }
+    crate::ws::relay(&state, &d, sig("c3", A::Accept, None)).await;
+    assert_eq!(seen(3), vec![(A::Reject, dan_id, "c3".to_string())]);
+
+    // A user whose last device went leaves the call.
+    state.group_calls.lock().unwrap().get_mut(&conv).unwrap().participants.retain(|&p| p < 1000);
+    crate::ws::relay(&state, &b, sig("c3", A::Accept, None)).await;
+    seen(0);
+    seen(1);
+    crate::ws::leave_group_calls(&state, &b).await;
+    assert_eq!(seen(0), vec![(A::Hangup, bob_id, "c3".to_string())]);
+    assert_eq!(state.group_calls.lock().unwrap()[&conv].participants, vec![alice_id]);
+}
+
+#[test]
+fn custom_particles_and_frames_are_validated() {
+    use proto::{CustomFrame, CustomParticles, ProfileCustom};
+    let mut c = ProfileCustom { particles: "custom".into(), ..Default::default() };
+    assert!(c.validate().is_err(), "custom particles need a design");
+    c.custom_particles = Some(CustomParticles { colors: vec!["#FF00AA".into()], ..Default::default() });
+    c.avatar_frame = "custom".into();
+    c.custom_frame = Some(CustomFrame::default());
+    assert!(c.validate().is_ok());
+    assert_eq!(c.custom_particles.as_ref().unwrap().colors, vec!["#ff00aa".to_string()], "colors are normalized");
+    let bad = [
+        CustomParticles { count: 200, ..Default::default() },
+        CustomParticles { shape: "emoji".into(), emoji: String::new(), ..Default::default() },
+        CustomParticles { colors: vec!["red".into()], ..Default::default() },
+        CustomParticles { direction: "sideways".into(), ..Default::default() },
+    ];
+    for p in bad {
+        let mut c = ProfileCustom { custom_particles: Some(p), ..Default::default() };
+        assert!(c.validate().is_err());
+    }
+    let mut c = ProfileCustom { custom_frame: Some(CustomFrame { colors: vec![], ..Default::default() }), ..Default::default() };
+    assert!(c.validate().is_err(), "a frame needs a color");
+    let mut c = ProfileCustom { custom_frame: Some(CustomFrame { width: 30, ..Default::default() }), ..Default::default() };
+    assert!(c.validate().is_err());
+}
+
+#[test]
+fn downtify_matches_library_songs() {
+    let track = |title: &str, artist: &str| proto::Track {
+        id: title.into(), title: title.into(), artist: artist.into(), album: String::new(),
+        duration: 0, has_cover: false, key: String::new(),
+    };
+    let found = vec![track("One More Time (Live)", "Daft Punk"), track("One More Time", "Daft Punk"), track("One More Time", "Other")];
+    let best = crate::downtify::best_match(&found, "One More Time", "Daft Punk, Romanthony").unwrap();
+    assert_eq!((best.title.as_str(), best.artist.as_str()), ("One More Time", "Daft Punk"));
+    assert!(crate::downtify::best_match(&found, "Around the World", "Daft Punk").is_none());
 }
 
 #[tokio::test]
@@ -2032,4 +2235,884 @@ async fn pinning_messages() {
     // A locked one-to-one conversation cannot be pinned in.
     call(&app, "DELETE", &format!("/api/friends/{bob_id}"), &alice, Value::Null).await;
     assert_eq!(call(&app, "PUT", &pin, &alice, json!({"message_id": first["id"]})).await.0, StatusCode::FORBIDDEN);
+}
+
+/// E2EE (docs/plan-e2ee.md), driven with the app's real `crypto` crate.
+mod e2ee {
+    use super::*;
+    use crate::auth::now_ms;
+    use crypto::{
+        group::{open_event, ConversationSecret, InboundGroup, OutboundGroup},
+        identity::{random_token, PeerDevice, SignedDevice, UserIdentity},
+        olm::{Device, Envelope, SignedOneTimeKey},
+        sha256_hex,
+    };
+
+    struct Member {
+        token: String,
+        id: i64,
+        identity: UserIdentity,
+        device: Device,
+    }
+
+    /// An account with a master key and one published device (3 one-time keys and a
+    /// fallback key).
+    async fn member(app: &Router, name: &str) -> Member {
+        let (token, id) = account(app, name).await;
+        let identity = UserIdentity::generate();
+        let mut device = Device::new(id);
+        let master = json!({"public_key": identity.public_key()});
+        assert_eq!(call(app, "PUT", "/api/keys/master", &token, master).await.0, StatusCode::NO_CONTENT);
+        let one_time_keys = device.generate_one_time_keys(3);
+        let fallback = device.generate_fallback_key();
+        device.mark_published();
+        let body = json!({
+            "device": device.signed(&identity),
+            "name": "Test",
+            "one_time_keys": one_time_keys,
+            "fallback_key": fallback,
+        });
+        let (status, count) = call(app, "POST", "/api/keys/devices", &token, body).await;
+        assert_eq!(status, StatusCode::OK, "{count}");
+        assert_eq!(count, json!({"one_time_keys": 3, "has_fallback": true}));
+        Member { token, id, identity, device }
+    }
+
+    /// `of`'s device as `me` trusts it: through the server, checked against `of`'s master
+    /// key (pinned out of band by the app; known here).
+    async fn peer(app: &Router, me: &Member, of: &Member) -> PeerDevice {
+        let url = format!("/api/users/{}/keys", of.id);
+        let (status, keys) = call(app, "GET", &url, &me.token, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{keys}");
+        assert_eq!(keys["master_key"], of.identity.public_key());
+        let device: SignedDevice = serde_json::from_value(keys["devices"][0].clone()).unwrap();
+        device.verify(of.id, &of.identity.public_key()).unwrap()
+    }
+
+    /// A request with exactly these headers (no session unless given).
+    async fn anonymous(app: &Router, method: &str, uri: &str, headers: &[(&str, &str)], body: Value) -> (StatusCode, Value) {
+        let mut request = Request::builder().method(method).uri(uri).header("content-type", "application/json");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let body = Body::from(if body.is_null() { String::new() } else { body.to_string() });
+        let (status, bytes) = send(app, request.body(body).unwrap()).await;
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    async fn upload_blob(app: &Router, token: &str, bytes: Vec<u8>) -> (StatusCode, Value) {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/blobs")
+            .header("authorization", format!("Bearer {token}"))
+            .header("x-app-version", "0.7.0")
+            .header("content-type", "application/octet-stream")
+            .body(Body::from(bytes))
+            .unwrap();
+        let (status, body) = send(app, request).await;
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
+
+    async fn entry(app: &Router, token: &str, id: i64) -> Value {
+        let (_, list) = call(app, "GET", "/api/conversations", token, Value::Null).await;
+        list.as_array().unwrap().iter().find(|c| c["id"] == id).cloned().unwrap()
+    }
+
+    fn delivery(secret: &ConversationSecret) -> Value {
+        json!({"epoch": secret.epoch, "delivery_hash": secret.delivery_hash()})
+    }
+
+    #[tokio::test]
+    async fn devices_keys_and_to_device() {
+        let state = app_state("", "").await;
+        let app = api::router(state.clone());
+        let (eve, eve_id) = account(&app, "eve").await;
+        let early = json!({"device": Device::new(eve_id).signed(&UserIdentity::generate())});
+        let (status, _) = call(&app, "POST", "/api/keys/devices", &eve, early).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "no master key yet");
+
+        let mut alice = member(&app, "alice").await;
+        let mut bob = member(&app, "bob").await;
+        befriend(&app, &alice.token, alice.id, &bob.token, "bob").await;
+
+        // A device of someone else is refused.
+        let foreign = json!({"device": Device::new(bob.id).signed(&alice.identity)});
+        assert_eq!(call(&app, "POST", "/api/keys/devices", &alice.token, foreign).await.0, StatusCode::BAD_REQUEST);
+        // The master key is set once; replacing it needs the password.
+        let other = json!({"public_key": UserIdentity::generate().public_key()});
+        assert_eq!(call(&app, "PUT", "/api/keys/master", &alice.token, other.clone()).await.0, StatusCode::CONFLICT);
+        let mut replace = other.clone();
+        replace["replace"] = json!(true);
+        replace["password"] = json!("mauvais-mdp");
+        assert_eq!(call(&app, "PUT", "/api/keys/master", &alice.token, replace).await.0, StatusCode::FORBIDDEN);
+        let same = json!({"public_key": alice.identity.public_key()});
+        assert_eq!(call(&app, "PUT", "/api/keys/master", &alice.token, same).await.0, StatusCode::NO_CONTENT);
+
+        // Keys are for friends (and people sharing a conversation) only.
+        let url = format!("/api/users/{}/keys", alice.id);
+        assert_eq!(call(&app, "GET", &url, &eve, Value::Null).await.0, StatusCode::NOT_FOUND);
+        let alice_peer = peer(&app, &bob, &alice).await;
+        let bob_peer = peer(&app, &alice, &bob).await;
+
+        // Bob claims one of Alice's one-time keys and opens an Olm session.
+        let claim = json!({"devices": [{"user_id": alice.id, "device_id": alice.device.device_id()}]});
+        let (status, claimed) = call(&app, "POST", "/api/keys/claim", &bob.token, claim.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{claimed}");
+        assert_eq!(claimed[0]["fallback"], false);
+        let key: SignedOneTimeKey = serde_json::from_value(claimed[0]["key"].clone()).unwrap();
+        let (_, count) = call(&app, "GET", "/api/keys/one-time", &alice.token, Value::Null).await;
+        assert_eq!(count["one_time_keys"], 2);
+        let envelope = bob.device.encrypt_to(&alice_peer, Some(&key), b"bonjour").unwrap();
+        let mut alice_events = listen(&state, alice.id);
+        let message = json!({"messages": [
+            {"user_id": alice.id, "device_id": alice.device.device_id(), "envelope": envelope}
+        ]});
+        assert_eq!(call(&app, "POST", "/api/to-device", &bob.token, message.clone()).await.0, StatusCode::NO_CONTENT);
+        assert!(drain(&mut alice_events).iter().any(|e| matches!(e, proto::ServerEvent::ToDevice)));
+        // Eve has no device (and is no friend): refused.
+        assert_eq!(call(&app, "POST", "/api/to-device", &eve, message).await.0, StatusCode::BAD_REQUEST);
+
+        // Alice fetches, decrypts, then acknowledges.
+        let (status, inbox) = call(&app, "GET", "/api/to-device", &alice.token, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{inbox}");
+        assert_eq!(inbox.as_array().unwrap().len(), 1);
+        assert_eq!(inbox[0]["sender_user"], bob.id);
+        assert_eq!(inbox[0]["sender_device"], bob.device.device_id());
+        let envelope: Envelope = serde_json::from_value(inbox[0]["envelope"].clone()).unwrap();
+        assert_eq!(alice.device.decrypt(&envelope, &bob_peer).unwrap(), b"bonjour");
+        let ack = format!("/api/to-device?after={}", inbox[0]["id"]);
+        assert_eq!(call(&app, "GET", &ack, &alice.token, Value::Null).await.1, json!([]));
+        assert_eq!(call(&app, "GET", "/api/to-device", &alice.token, Value::Null).await.1, json!([]));
+
+        // Once the one-time keys run out, the fallback key is handed out.
+        for _ in 0..2 {
+            assert_eq!(call(&app, "POST", "/api/keys/claim", &bob.token, claim.clone()).await.1[0]["fallback"], false);
+        }
+        let (_, last) = call(&app, "POST", "/api/keys/claim", &bob.token, claim).await;
+        assert_eq!(last[0]["fallback"], true);
+        assert!(last[0]["key"].is_object());
+
+        // Removing a device signs its sessions out and tells friends.
+        let mut bob_events = listen(&state, bob.id);
+        let url = format!("/api/keys/devices/{}", alice.device.device_id());
+        assert_eq!(call(&app, "DELETE", &url, &alice.token, Value::Null).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(call(&app, "GET", "/api/me", &alice.token, Value::Null).await.0, StatusCode::UNAUTHORIZED);
+        let told = drain(&mut bob_events);
+        assert!(told.iter().any(|e| matches!(e, proto::ServerEvent::Devices { user_id } if *user_id == alice.id)));
+        let (_, keys) = call(&app, "GET", &format!("/api/users/{}/keys", alice.id), &bob.token, Value::Null).await;
+        assert_eq!(keys["devices"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn sealed_sender_events() {
+        let state = app_state("", "").await;
+        let app = api::router(state.clone());
+        let alice = member(&app, "alice").await;
+        let bob = member(&app, "bob").await;
+        let (eve, _) = account(&app, "eve").await;
+        befriend(&app, &alice.token, alice.id, &bob.token, "bob").await;
+        let chat = direct(&app, &alice.token, bob.id).await.1["id"].as_i64().unwrap();
+        let fresh = entry(&app, &bob.token, chat).await;
+        assert_eq!((fresh["needs_rotation"].clone(), fresh["epoch"].clone()), (json!(true), json!(0)));
+
+        // The first epoch: members only, exactly one step, first writer wins.
+        let secret = ConversationSecret::generate(chat, 1);
+        let url = format!("/api/conversations/{chat}/delivery");
+        assert_eq!(call(&app, "PUT", &url, &eve, delivery(&secret)).await.0, StatusCode::NOT_FOUND);
+        let skip = json!({"epoch": 2, "delivery_hash": secret.delivery_hash()});
+        assert_eq!(call(&app, "PUT", &url, &alice.token, skip).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(call(&app, "PUT", &url, &alice.token, delivery(&secret)).await.0, StatusCode::NO_CONTENT);
+        let late = ConversationSecret::generate(chat, 1);
+        assert_eq!(call(&app, "PUT", &url, &bob.token, delivery(&late)).await.0, StatusCode::CONFLICT);
+        assert_eq!(entry(&app, &bob.token, chat).await["needs_rotation"], false);
+
+        // Alice posts with the delivery token only, no session.
+        let mut group = OutboundGroup::new(chat, alice.id, alice.device.device_id(), now_ms());
+        let mut bob_in = InboundGroup::from_room_key(&group.room_key(), &peer(&app, &bob, &alice).await).unwrap();
+        let blob = crypto::b64(&group.encrypt(&secret, b"salut").unwrap());
+        let delete_secret = random_token();
+        let events = format!("/api/conversations/{chat}/events");
+        let event = json!({"blob": blob, "delete_hash": sha256_hex(&delete_secret), "counts": true});
+        let token = secret.delivery_token();
+        let sealed = [("x-delivery-token", token.as_str())];
+        assert_eq!(anonymous(&app, "POST", &events, &[], event.clone()).await.0, StatusCode::FORBIDDEN);
+        let wrong = late.delivery_token();
+        let (status, _) = anonymous(&app, "POST", &events, &[("x-delivery-token", &wrong)], event.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let mut bob_events = listen(&state, bob.id);
+        let (status, posted) = anonymous(&app, "POST", &events, &sealed, event).await;
+        assert_eq!(status, StatusCode::OK, "{posted}");
+        let pushed = drain(&mut bob_events);
+        assert!(pushed.iter().any(|e| matches!(e, proto::ServerEvent::Event { event } if event.blob == blob)));
+
+        // Nothing stored says who wrote it.
+        let columns: Vec<(String,)> =
+            sqlx::query_as("SELECT name FROM pragma_table_info('events')").fetch_all(&state.db).await.unwrap();
+        assert!(columns.iter().all(|(c,)| !c.contains("sender") && !c.contains("user")), "{columns:?}");
+
+        // Members read it back; Bob's app learns the sender from inside the blob.
+        let (_, list) = call(&app, "GET", &events, &bob.token, Value::Null).await;
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        let stored = crypto::unb64(list[0]["blob"].as_str().unwrap()).unwrap();
+        let read = bob_in.decrypt(&open_event(&secret, &stored).unwrap()).unwrap();
+        assert_eq!((read.sender_user, read.body.as_slice()), (alice.id, &b"salut"[..]));
+        assert_eq!(call(&app, "GET", &events, &eve, Value::Null).await.0, StatusCode::NOT_FOUND);
+
+        // A blob sealed for another epoch is refused.
+        let other_epoch = crypto::b64(&group.encrypt(&secret.rotate(), b"x").unwrap());
+        let (status, _) = anonymous(&app, "POST", &events, &sealed, json!({"blob": other_epoch})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // Unread counts and read marks on events.
+        let listed = entry(&app, &bob.token, chat).await;
+        assert_eq!(listed["event_unread"], 1);
+        assert_eq!(listed["last_event"]["id"], posted["id"]);
+        let mut alice_events = listen(&state, alice.id);
+        let read_url = format!("/api/conversations/{chat}/events/read");
+        let mark = json!({"up_to": posted["id"]});
+        assert_eq!(call(&app, "POST", &read_url, &bob.token, mark).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(entry(&app, &bob.token, chat).await["event_unread"], 0);
+        assert!(drain(&mut alice_events).iter().any(|e| matches!(e, proto::ServerEvent::EventsRead { .. })));
+
+        // Deleting needs the secret; the content is erased.
+        let one = format!("/api/conversations/{chat}/events/{}", posted["id"]);
+        let (status, _) = anonymous(&app, "DELETE", &one, &[("x-delete-secret", "devine")], Value::Null).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = anonymous(&app, "DELETE", &one, &[("x-delete-secret", &delete_secret)], Value::Null).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, list) = call(&app, "GET", &events, &bob.token, Value::Null).await;
+        assert_eq!((list[0]["deleted"].clone(), list[0]["blob"].clone()), (json!(true), json!("")));
+
+        // No longer friends: the conversation is locked, the token no longer posts.
+        call(&app, "DELETE", &format!("/api/friends/{}", bob.id), &alice.token, Value::Null).await;
+        let next = json!({"blob": crypto::b64(&group.encrypt(&secret, b"encore").unwrap())});
+        assert_eq!(anonymous(&app, "POST", &events, &sealed, next).await.0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn membership_changes_revoke_the_delivery_token() {
+        let state = app_state("", "").await;
+        let app = api::router(state.clone());
+        let (alice, alice_id) = account(&app, "alice").await;
+        let (bob, bob_id) = account(&app, "bob").await;
+        let (carol, carol_id) = account(&app, "carol").await;
+        befriend(&app, &alice, alice_id, &bob, "bob").await;
+        befriend(&app, &alice, alice_id, &carol, "carol").await;
+        let new = json!({"member_ids": [bob_id], "name": "Groupe"});
+        let id = call(&app, "POST", "/api/conversations", &alice, new).await.1["id"].as_i64().unwrap();
+        let url = format!("/api/conversations/{id}/delivery");
+        let events = format!("/api/conversations/{id}/events");
+        let first = ConversationSecret::generate(id, 1);
+        assert_eq!(call(&app, "PUT", &url, &alice, delivery(&first)).await.0, StatusCode::NO_CONTENT);
+        let mut group = OutboundGroup::new(id, alice_id, "dev", now_ms());
+        let token = first.delivery_token();
+        let post = json!({"blob": crypto::b64(&group.encrypt(&first, b"un").unwrap()), "counts": true});
+        assert_eq!(anonymous(&app, "POST", &events, &[("x-delivery-token", &token)], post).await.0, StatusCode::OK);
+
+        // Carol joins: the old token stops, a member starts the next epoch.
+        let mut bob_events = listen(&state, bob_id);
+        let add = format!("/api/conversations/{id}/members");
+        assert_eq!(call(&app, "POST", &add, &alice, json!({"user_ids": [carol_id]})).await.0, StatusCode::OK);
+        let told = drain(&mut bob_events);
+        assert!(told.iter().any(|e| matches!(e, proto::ServerEvent::Rotate { conversation_id } if *conversation_id == id)));
+        assert_eq!(entry(&app, &carol, id).await["needs_rotation"], true);
+        let stale = json!({"blob": crypto::b64(&group.encrypt(&first, b"deux").unwrap())});
+        assert_eq!(anonymous(&app, "POST", &events, &[("x-delivery-token", &token)], stale).await.0, StatusCode::FORBIDDEN);
+        let second = first.rotate();
+        assert_eq!(call(&app, "PUT", &url, &bob, delivery(&second)).await.0, StatusCode::NO_CONTENT);
+        let token = second.delivery_token();
+        let post = json!({"blob": crypto::b64(&group.encrypt(&second, b"trois").unwrap())});
+        assert_eq!(anonymous(&app, "POST", &events, &[("x-delivery-token", &token)], post).await.0, StatusCode::OK);
+
+        // Leaving revokes it again.
+        let leave = format!("/api/conversations/{id}/leave");
+        assert_eq!(call(&app, "POST", &leave, &carol, Value::Null).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(entry(&app, &bob, id).await["needs_rotation"], true);
+    }
+
+    #[tokio::test]
+    async fn encrypted_blobs() {
+        let mut state = app_state("", "").await;
+        {
+            let config = std::sync::Arc::make_mut(&mut state.config);
+            config.max_upload = 1_000_000;
+            config.user_quota = 300_000;
+        }
+        let app = api::router(state.clone());
+        let (alice, alice_id) = account(&app, "alice").await;
+        let (bob, bob_id) = account(&app, "bob").await;
+        befriend(&app, &alice, alice_id, &bob, "bob").await;
+
+        // Only the shape of crypto::media output is accepted.
+        assert_eq!(upload_blob(&app, &alice, b"GCM1 too short".to_vec()).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(upload_blob(&app, &alice, vec![0; 20 + 65_552]).await.0, StatusCode::BAD_REQUEST);
+        let (key, sealed) = crypto::media::encrypt(b"une photo");
+        let (status, blob) = upload_blob(&app, &alice, sealed.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{blob}");
+        assert_eq!(blob["size"], sealed.len());
+
+        // Anyone with the id downloads it (no header); only the key opens it.
+        let id = blob["id"].as_str().unwrap().to_string();
+        let request = Request::builder().uri(format!("/api/blobs/{id}")).body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.headers()["content-type"], "application/octet-stream");
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(crypto::media::decrypt(&key, &bytes, 9).unwrap(), b"une photo");
+
+        // The padded size counts against the quota: four fit in 300 000 bytes.
+        for _ in 0..3 {
+            assert_eq!(upload_blob(&app, &alice, crypto::media::encrypt(b"x").1).await.0, StatusCode::OK);
+        }
+        let (status, _) = upload_blob(&app, &alice, crypto::media::encrypt(b"x").1).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+        // An event keeps its blobs; deleting the event deletes them.
+        let chat = direct(&app, &alice, bob_id).await.1["id"].as_i64().unwrap();
+        let secret = ConversationSecret::generate(chat, 1);
+        let url = format!("/api/conversations/{chat}/delivery");
+        assert_eq!(call(&app, "PUT", &url, &alice, delivery(&secret)).await.0, StatusCode::NO_CONTENT);
+        let mut group = OutboundGroup::new(chat, alice_id, "dev", now_ms());
+        let events = format!("/api/conversations/{chat}/events");
+        let token = secret.delivery_token();
+        let sealed_header = [("x-delivery-token", token.as_str())];
+        let delete_secret = random_token();
+        let mut event = json!({
+            "blob": crypto::b64(&group.encrypt(&secret, b"photo").unwrap()),
+            "refs": [id, "inconnu"],
+            "delete_hash": sha256_hex(&delete_secret),
+            "counts": true,
+        });
+        assert_eq!(anonymous(&app, "POST", &events, &sealed_header, event.clone()).await.0, StatusCode::BAD_REQUEST);
+        event["refs"] = json!([id]);
+        let (status, posted) = anonymous(&app, "POST", &events, &sealed_header, event).await;
+        assert_eq!(status, StatusCode::OK, "{posted}");
+        let blob_url = format!("/api/blobs/{id}");
+        assert_eq!(call(&app, "DELETE", &blob_url, &bob, Value::Null).await.0, StatusCode::NOT_FOUND, "not the uploader");
+        assert_eq!(call(&app, "DELETE", &blob_url, &alice, Value::Null).await.0, StatusCode::CONFLICT, "still used");
+        let one = format!("/api/conversations/{chat}/events/{}", posted["id"]);
+        let (status, _) = anonymous(&app, "DELETE", &one, &[("x-delete-secret", &delete_secret)], Value::Null).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let gone = Request::builder().uri(&blob_url).body(Body::empty()).unwrap();
+        assert_eq!(send(&app, gone).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn key_backup_and_account_data_are_versioned() {
+        let state = app_state("", "").await;
+        let app = api::router(state.clone());
+        let (alice, alice_id) = account(&app, "alice").await;
+        assert_eq!(call(&app, "GET", "/api/keys/backup", &alice, Value::Null).await.0, StatusCode::NOT_FOUND);
+        let wrapped = json!({"version": 1, "salt": "c2Vs", "kdf": {"m_kib": 65536, "t": 3, "p": 1}, "sealed": "AAAA"});
+        let put = |expected: i64| json!({"wrapped": wrapped, "backup": "YmFja3Vw", "expected_version": expected});
+        assert_eq!(call(&app, "PUT", "/api/keys/backup", &alice, put(0)).await.1["version"], 1);
+        assert_eq!(call(&app, "PUT", "/api/keys/backup", &alice, put(0)).await.0, StatusCode::CONFLICT);
+        assert_eq!(call(&app, "PUT", "/api/keys/backup", &alice, put(1)).await.1["version"], 2);
+        let (_, backup) = call(&app, "GET", "/api/keys/backup", &alice, Value::Null).await;
+        assert_eq!((backup["version"].clone(), backup["wrapped"].clone()), (json!(2), wrapped.clone()));
+        let garbage = json!({"wrapped": wrapped, "backup": "pas du base64 !", "expected_version": 2});
+        assert_eq!(call(&app, "PUT", "/api/keys/backup", &alice, garbage).await.0, StatusCode::BAD_REQUEST);
+
+        // Account data names the blobs it keeps; they must exist; other devices hear of it.
+        let mut events = listen(&state, alice_id);
+        let data = |refs: Value| json!({"data": "ZGF0YQ", "expected_version": 0, "refs": refs});
+        let url = "/api/keys/account-data";
+        assert_eq!(call(&app, "PUT", url, &alice, data(json!(["inconnu"]))).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(call(&app, "PUT", url, &alice, data(json!([]))).await.1["version"], 1);
+        assert!(drain(&mut events).iter().any(|e| matches!(e, proto::ServerEvent::Stickers)));
+        assert_eq!(call(&app, "GET", url, &alice, Value::Null).await.1["data"], "ZGF0YQ");
+    }
+
+    #[tokio::test]
+    async fn outdated_apps_are_refused() {
+        let mut state = app_state("", "").await;
+        std::sync::Arc::make_mut(&mut state.config).min_app_version = "0.7.0".into();
+        let app = api::router(state);
+        let body = json!({"username": "alice", "display_name": "A", "password": "motdepasse"});
+        let (status, error) = call(&app, "POST", "/api/register", "", body.clone()).await;
+        assert_eq!(status, StatusCode::UPGRADE_REQUIRED);
+        assert!(error["error"].as_str().unwrap().contains("mise à jour"));
+        let (status, session) = anonymous(&app, "POST", "/api/register", &[("x-app-version", "0.7.0")], body).await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        let auth = format!("Bearer {}", session["token"].as_str().unwrap());
+        let old = [("authorization", auth.as_str()), ("x-app-version", "0.6.2")];
+        assert_eq!(anonymous(&app, "GET", "/api/me", &old, Value::Null).await.0, StatusCode::UPGRADE_REQUIRED);
+        let new = [("authorization", auth.as_str()), ("x-app-version", "0.7.1")];
+        assert_eq!(anonymous(&app, "GET", "/api/me", &new, Value::Null).await.0, StatusCode::OK);
+        // File reads by id carry no header and are not checked.
+        assert_eq!(anonymous(&app, "GET", "/api/blobs/inconnu", &[], Value::Null).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn audience_epochs_rotate_when_friendships_end() {
+        let app = app().await;
+        let (alice, alice_id) = account(&app, "alice").await;
+        let (bob, _) = account(&app, "bob").await;
+        let url = "/api/keys/audience";
+        assert_eq!(call(&app, "GET", url, &alice, Value::Null).await.1, json!({"epoch": 0, "needs_rotation": false}));
+        assert_eq!(call(&app, "PUT", url, &alice, json!({"epoch": 2})).await.0, StatusCode::CONFLICT);
+        assert_eq!(call(&app, "PUT", url, &alice, json!({"epoch": 1})).await.0, StatusCode::NO_CONTENT);
+        // Another device of hers raced: it uses her key instead.
+        assert_eq!(call(&app, "PUT", url, &alice, json!({"epoch": 1})).await.0, StatusCode::CONFLICT);
+        befriend(&app, &alice, alice_id, &bob, "bob").await;
+        assert_eq!(call(&app, "GET", url, &alice, Value::Null).await.1["needs_rotation"], false);
+        // The friendship ends: Alice's next sealing uses a new epoch; Bob has none yet.
+        call(&app, "DELETE", &format!("/api/friends/{alice_id}"), &bob, Value::Null).await;
+        assert_eq!(call(&app, "GET", url, &alice, Value::Null).await.1, json!({"epoch": 1, "needs_rotation": true}));
+        assert_eq!(call(&app, "GET", url, &bob, Value::Null).await.1["needs_rotation"], false);
+        assert_eq!(call(&app, "PUT", url, &alice, json!({"epoch": 2})).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(call(&app, "GET", url, &alice, Value::Null).await.1, json!({"epoch": 2, "needs_rotation": false}));
+        // Blocking asks too.
+        befriend(&app, &alice, alice_id, &bob, "bob").await;
+        call(&app, "PUT", &format!("/api/blocks/{alice_id}"), &bob, Value::Null).await;
+        assert_eq!(call(&app, "GET", url, &alice, Value::Null).await.1["needs_rotation"], true);
+    }
+
+    /// A sealed blob as the app makes it: the epoch, then opaque bytes.
+    fn sealed_blob(epoch: u32, text: &str) -> String {
+        let mut bytes = epoch.to_be_bytes().to_vec();
+        bytes.extend(std::iter::repeat(7u8).take(60));
+        bytes.extend(text.as_bytes());
+        crypto::b64(&bytes)
+    }
+
+    #[tokio::test]
+    async fn sealed_profiles_notes_stories_and_guestbook() {
+        let mut state = app_state("", "").await;
+        {
+            let config = std::sync::Arc::make_mut(&mut state.config);
+            config.max_upload = 1_000_000;
+            config.user_quota = 1_000_000;
+        }
+        let app = api::router(state.clone());
+        let (alice, alice_id) = account(&app, "alice").await;
+        let (bob, bob_id) = account(&app, "bob").await;
+        let (eve, eve_id) = account(&app, "eve").await;
+        befriend(&app, &alice, alice_id, &bob, "bob").await;
+        let (status, group) =
+            call(&app, "POST", "/api/conversations", &alice, json!({"member_ids": [bob_id], "name": "G"})).await;
+        assert_eq!(status, StatusCode::OK);
+        // Eve shares a group with Alice (she sees her profile) but is no friend.
+        befriend(&app, &alice, alice_id, &eve, "eve").await;
+        let add = format!("/api/conversations/{}/members", group["id"]);
+        assert_eq!(call(&app, "POST", &add, &alice, json!({"user_ids": [eve_id]})).await.0, StatusCode::OK);
+        call(&app, "DELETE", &format!("/api/friends/{eve_id}"), &alice, Value::Null).await;
+        let file = |token: String| {
+            let app = app.clone();
+            async move {
+                let (_, blob) = upload_blob(&app, &token, crypto::media::encrypt(b"banniere").1).await;
+                blob["id"].as_str().unwrap().to_string()
+            }
+        };
+
+        // Profile: the plaintext customisation goes, the sealed one is for friends.
+        let plain = json!({"display_name": "Alice", "bio": "en clair", "custom": {"card_bg": "#112233"}});
+        assert_eq!(call(&app, "PUT", "/api/me", &alice, plain).await.0, StatusCode::OK);
+        let banner = file(alice.clone()).await;
+        let bad = json!({"blob": "pas du base64 !", "refs": []});
+        assert_eq!(call(&app, "PUT", "/api/me/sealed", &alice, bad).await.0, StatusCode::BAD_REQUEST);
+        let missing = json!({"blob": sealed_blob(1, "profil"), "refs": ["inconnu"]});
+        assert_eq!(call(&app, "PUT", "/api/me/sealed", &alice, missing).await.0, StatusCode::BAD_REQUEST);
+        let profile = json!({"blob": sealed_blob(1, "profil"), "refs": [banner], "guestbook_open": false});
+        assert_eq!(call(&app, "PUT", "/api/me/sealed", &alice, profile).await.0, StatusCode::NO_CONTENT);
+        let me = format!("/api/users/{alice_id}");
+        let (_, seen) = call(&app, "GET", &me, &bob, Value::Null).await;
+        assert_eq!(seen["sealed"], sealed_blob(1, "profil"));
+        assert_eq!((seen["bio"].as_str(), &seen["custom"]["card_bg"]), (Some(""), &json!("")));
+        let (status, stranger) = call(&app, "GET", &me, &eve, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(stranger.get("sealed").is_none(), "not a friend: name and photo only");
+        let (_, friends) = call(&app, "GET", "/api/friends", &bob, Value::Null).await;
+        assert_eq!(friends[0]["sealed_profile"], sealed_blob(1, "profil"));
+        let banner_url = format!("/api/blobs/{banner}");
+        assert_eq!(call(&app, "DELETE", &banner_url, &alice, Value::Null).await.0, StatusCode::CONFLICT, "kept by the profile");
+
+        // Guestbook: closed by the owner's sealed setting; friends only.
+        let wall = format!("/api/users/{alice_id}/guestbook/sealed");
+        let entry = json!({"blob": sealed_blob(1, "coucou"), "refs": []});
+        assert_eq!(call(&app, "POST", &wall, &bob, entry.clone()).await.0, StatusCode::FORBIDDEN);
+        let open = json!({"blob": sealed_blob(1, "profil"), "refs": [], "guestbook_open": true});
+        assert_eq!(call(&app, "PUT", "/api/me/sealed", &alice, open).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(call(&app, "POST", &wall, &eve, entry.clone()).await.0, StatusCode::FORBIDDEN);
+        let (status, posted) = call(&app, "POST", &wall, &bob, entry).await;
+        assert_eq!(status, StatusCode::OK, "{posted}");
+        let (_, entries) = call(&app, "GET", &format!("/api/users/{alice_id}/guestbook"), &alice, Value::Null).await;
+        assert_eq!((entries[0]["sealed"].clone(), entries[0]["author"]["id"].clone()), (json!(sealed_blob(1, "coucou")), json!(bob_id)));
+        let (status, hidden) = call(&app, "GET", &format!("/api/users/{alice_id}/guestbook"), &eve, Value::Null).await;
+        assert_eq!((status, hidden), (StatusCode::OK, json!([])), "not a friend: not even who wrote");
+        // The banner left the profile: deleted at once.
+        assert_eq!(send(&app, Request::builder().uri(&banner_url).body(Body::empty()).unwrap()).await.0, StatusCode::NOT_FOUND);
+
+        // Notes: friends see the sealed note; deleting it drops its file.
+        let clip = file(alice.clone()).await;
+        let mut bob_events = listen(&state, bob_id);
+        let (status, note) = call(&app, "PUT", "/api/notes/sealed", &alice, json!({"blob": sealed_blob(1, "note"), "refs": [clip]})).await;
+        assert_eq!(status, StatusCode::OK, "{note}");
+        assert!(drain(&mut bob_events).iter().any(|e| matches!(e, proto::ServerEvent::Note { entry } if entry.note.sealed.is_some())));
+        let (_, notes) = call(&app, "GET", "/api/notes", &bob, Value::Null).await;
+        assert_eq!((notes[0]["note"]["sealed"].clone(), notes[0]["note"]["text"].clone()), (json!(sealed_blob(1, "note")), json!("")));
+        assert_eq!(call(&app, "GET", "/api/notes", &eve, Value::Null).await.1, json!([]));
+        assert_eq!(call(&app, "DELETE", "/api/notes", &alice, Value::Null).await.0, StatusCode::NO_CONTENT);
+        let clip_url = format!("/api/blobs/{clip}");
+        assert_eq!(send(&app, Request::builder().uri(&clip_url).body(Body::empty()).unwrap()).await.0, StatusCode::NOT_FOUND);
+
+        // Stories: live at once, never served by the plaintext routes; a reshare keeps
+        // the files after the original is deleted.
+        let photo = file(alice.clone()).await;
+        assert_eq!(
+            call(&app, "POST", "/api/stories/sealed", &alice, json!({"blob": sealed_blob(1, "story"), "refs": []})).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let (status, story) =
+            call(&app, "POST", "/api/stories/sealed", &alice, json!({"blob": sealed_blob(1, "story"), "refs": [photo]})).await;
+        assert_eq!(status, StatusCode::OK, "{story}");
+        assert_eq!(story["state"], "live");
+        let (_, reels) = call(&app, "GET", "/api/stories", &bob, Value::Null).await;
+        assert_eq!(reels[0]["stories"][0]["sealed"], sealed_blob(1, "story"));
+        let media = format!("/api/stories/{}/media?k={}", story["id"], story["key"].as_str().unwrap());
+        assert_eq!(send(&app, Request::builder().uri(&media).body(Body::empty()).unwrap()).await.0, StatusCode::NOT_FOUND);
+        sqlx::query("UPDATE stories SET state = 'archived'").execute(&state.db).await.unwrap();
+        let (status, reshared) = call(&app, "POST", &format!("/api/stories/{}/reshare", story["id"]), &alice, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{reshared}");
+        assert_eq!(reshared["sealed"], sealed_blob(1, "story"));
+        let photo_url = format!("/api/blobs/{photo}");
+        assert_eq!(call(&app, "DELETE", &format!("/api/stories/{}", reshared["id"]), &alice, Value::Null).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(send(&app, Request::builder().uri(&photo_url).body(Body::empty()).unwrap()).await.0, StatusCode::OK, "the archive keeps it");
+        assert_eq!(call(&app, "DELETE", &format!("/api/stories/{}", story["id"]), &alice, Value::Null).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(send(&app, Request::builder().uri(&photo_url).body(Body::empty()).unwrap()).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn call_signalling_travels_over_olm() {
+        let state = app_state("", "").await;
+        let app = api::router(state.clone());
+        let mut alice = member(&app, "alice").await;
+        let mut bob = member(&app, "bob").await;
+        befriend(&app, &alice.token, alice.id, &bob.token, "bob").await;
+        let chat = direct(&app, &alice.token, bob.id).await.1["id"].as_i64().unwrap();
+
+        // Invite and Accept still wake the callee on the socket, while Offer/Answer/Ice
+        // are dropped if sent unencrypted over WebSocket.
+        let alice_user = crate::auth::user_for_token(&state, &alice.token).await.unwrap();
+        let mut bob_events = listen(&state, bob.id);
+        let plain = |action| proto::CallSignal {
+            call_id: "c1".into(),
+            conversation_id: chat,
+            action,
+            video: true,
+            payload: json!({"sdp": "v=0"}),
+            to: None,
+            group: false,
+        };
+        crate::ws::relay(&state, &alice_user, plain(proto::CallAction::Invite)).await;
+        crate::ws::relay(&state, &alice_user, plain(proto::CallAction::Offer)).await;
+        crate::ws::relay(&state, &alice_user, plain(proto::CallAction::Ice)).await;
+        let relayed: Vec<_> = drain(&mut bob_events)
+            .into_iter()
+            .filter_map(|e| match e {
+                proto::ServerEvent::Call { signal, .. } => Some(signal.action),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(relayed, vec![proto::CallAction::Invite], "SDP and ICE never cross ws::relay");
+
+        // Instead, Alice claims Bob's key and sends Offer + ICE as Olm to-device envelopes.
+        let bob_peer = peer(&app, &alice, &bob).await;
+        let alice_peer = peer(&app, &bob, &alice).await;
+        let claim = json!({"devices": [{"user_id": bob.id, "device_id": bob.device.device_id()}]});
+        let (_, claimed) = call(&app, "POST", "/api/keys/claim", &alice.token, claim).await;
+        let otk: SignedOneTimeKey = serde_json::from_value(claimed[0]["key"].clone()).unwrap();
+
+        let offer_json = serde_json::to_string(&plain(proto::CallAction::Offer)).unwrap();
+        let ice_json = serde_json::to_string(&plain(proto::CallAction::Ice)).unwrap();
+        let env1 = alice
+            .device
+            .encrypt_to(&bob_peer, Some(&otk), &serde_json::to_vec(&crypto::keyring::ToDevice::CallSignal { signal: offer_json.clone() }).unwrap())
+            .unwrap();
+        let env2 = alice
+            .device
+            .encrypt_to(&bob_peer, None, &serde_json::to_vec(&crypto::keyring::ToDevice::CallSignal { signal: ice_json.clone() }).unwrap())
+            .unwrap();
+        let batch = json!({"messages": [
+            {"user_id": bob.id, "device_id": bob.device.device_id(), "envelope": env1},
+            {"user_id": bob.id, "device_id": bob.device.device_id(), "envelope": env2},
+        ]});
+        assert_eq!(call(&app, "POST", "/api/to-device", &alice.token, batch).await.0, StatusCode::NO_CONTENT);
+        assert!(drain(&mut bob_events).iter().any(|e| matches!(e, proto::ServerEvent::ToDevice)));
+
+        let (_, inbox) = call(&app, "GET", "/api/to-device", &bob.token, Value::Null).await;
+        assert_eq!(inbox.as_array().unwrap().len(), 2);
+        for (item, expected) in inbox.as_array().unwrap().iter().zip([offer_json, ice_json]) {
+            let env: Envelope = serde_json::from_value(item["envelope"].clone()).unwrap();
+            let decrypted = bob.device.decrypt(&env, &alice_peer).unwrap();
+            let parsed: crypto::keyring::ToDevice = serde_json::from_slice(&decrypted).unwrap();
+            assert_eq!(parsed, crypto::keyring::ToDevice::CallSignal { signal: expected });
+        }
+    }
+
+    #[tokio::test]
+    async fn device_rename_and_linking() {
+        let state = app_state("", "").await;
+        let app = api::router(state.clone());
+        let (alice_token, alice_id) = account(&app, "alice").await;
+        let (bob_token, _) = account(&app, "bob").await;
+
+        let mut phone = crypto::keyring::Keyring::create(alice_id, "une phrase assez longue", crypto::backup::KdfParams::MINIMUM).unwrap();
+        assert_eq!(
+            call(&app, "PUT", "/api/keys/master", &alice_token, json!({"public_key": phone.master_key()})).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let up = phone.device_upload();
+        phone.mark_published();
+        let add = json!({"device": up.device, "name": "Téléphone", "one_time_keys": up.one_time_keys, "fallback_key": up.fallback_key});
+        assert_eq!(call(&app, "POST", "/api/keys/devices", &alice_token, add).await.0, StatusCode::OK);
+
+        // Renaming a device.
+        let dev_url = format!("/api/keys/devices/{}", phone.device_id());
+        assert_eq!(call(&app, "PUT", &dev_url, &alice_token, json!({"name": "  "})).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(call(&app, "PUT", &dev_url, &alice_token, json!({"name": "Pixel 9"})).await.0, StatusCode::NO_CONTENT);
+        let (_, listed) = call(&app, "GET", "/api/keys/devices", &alice_token, Value::Null).await;
+        assert_eq!(listed[0]["name"], "Pixel 9");
+        assert_eq!(listed[0]["current"], true);
+
+        // Second session (new desktop, no device yet) creates a 6-word link request.
+        let (_, desktop_sess) = call(&app, "POST", "/api/login", "", json!({"username": "alice", "password": "motdepasse"})).await;
+        let desktop_token = desktop_sess["token"].as_str().unwrap().to_string();
+        let pending = crypto::link::PendingLink::create(alice_id);
+        let req_body = json!({"code_hash": pending.code_hash(), "request": pending.request_blob()});
+        assert_eq!(call(&app, "POST", "/api/keys/link", &desktop_token, req_body).await.0, StatusCode::NO_CONTENT);
+
+        // Another user cannot read or approve Alice's link; un-published session cannot approve.
+        let link_url = format!("/api/keys/link/{}", pending.code_hash());
+        assert_eq!(call(&app, "GET", &link_url, &bob_token, Value::Null).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            call(&app, "PUT", &link_url, &desktop_token, json!({"answer": "AAAA"})).await.0,
+            StatusCode::BAD_REQUEST,
+            "desktop session has no bound device yet"
+        );
+
+        // Phone reads, signs & wraps over Olm, approves; desktop wakes up and completes.
+        let mut events = listen(&state, alice_id);
+        let (status, fetched) = call(&app, "GET", &link_url, &alice_token, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(fetched["answer"].is_null());
+        let answer = phone.approve_link(pending.words(), fetched["request"].as_str().unwrap()).unwrap();
+        assert_eq!(call(&app, "PUT", &link_url, &alice_token, json!({"answer": answer})).await.0, StatusCode::NO_CONTENT);
+        assert!(drain(&mut events).iter().any(|e| matches!(e, proto::ServerEvent::DeviceLink)));
+
+        let (_, ready) = call(&app, "GET", &link_url, &desktop_token, Value::Null).await;
+        let desktop_kr = crypto::keyring::Keyring::from_link(pending, ready["answer"].as_str().unwrap()).unwrap();
+        assert_eq!(desktop_kr.master_key(), phone.master_key());
+        assert_eq!(call(&app, "DELETE", &link_url, &desktop_token, Value::Null).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(call(&app, "GET", &link_url, &desktop_token, Value::Null).await.0, StatusCode::NOT_FOUND);
+
+        // Desktop now publishes its master-signed device cleanly.
+        let pub_desktop = json!({"device": desktop_kr.signed_device(), "name": "PC Bureau"});
+        assert_eq!(call(&app, "POST", "/api/keys/devices", &desktop_token, pub_desktop).await.0, StatusCode::OK);
+        let (_, both) = call(&app, "GET", "/api/keys/devices", &desktop_token, Value::Null).await;
+        assert_eq!(both.as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn legacy_migration_and_30_day_wipe() {
+        let mut state = app_state("", "").await;
+        {
+            let config = std::sync::Arc::make_mut(&mut state.config);
+            config.max_upload = 1_000_000;
+            config.user_quota = 5_000_000;
+        }
+        let pre_app = api::router(state.clone());
+        let alice = member(&pre_app, "alice").await;
+        let bob = member(&pre_app, "bob").await;
+        let (carol, carol_id) = account(&pre_app, "carol").await;
+        befriend(&pre_app, &alice.token, alice.id, &bob.token, "bob").await;
+        befriend(&pre_app, &alice.token, alice.id, &carol, "carol").await;
+
+        // Pre-0.7.0 plaintext data for Alice, Bob and Carol.
+        let (_, banner_media) = upload(&pre_app, &alice.token, "image/png", &png(40, 20)).await;
+        let banner_id = banner_media["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            call(&pre_app, "PUT", "/api/me", &alice.token, json!({"display_name": "Alice", "bio": "ancienne bio", "banner_id": banner_id})).await.0,
+            StatusCode::OK
+        );
+        let (_, st_media) = upload(&pre_app, &alice.token, "image/png", &png(64, 64)).await;
+        let st_media_id = st_media["id"].as_str().unwrap().to_string();
+        let (_, sticker) = call(&pre_app, "POST", "/api/stickers", &alice.token, json!({"media_id": st_media_id})).await;
+        let sticker_id = sticker["id"].as_i64().unwrap();
+
+        let (_, story_pic) = upload(&pre_app, &alice.token, "image/png", &png(30, 40)).await;
+        let story_pic_id = story_pic["id"].as_str().unwrap().to_string();
+        let (_, story) = call(&pre_app, "POST", "/api/stories", &alice.token, json!({"media_id": story_pic_id})).await;
+        let story_id = story["id"].as_i64().unwrap();
+        crate::stories::expire(&state, story["expires_at"].as_i64().unwrap() + 1).await.unwrap();
+
+        assert_eq!(
+            call(&pre_app, "PUT", "/api/notes", &alice.token, json!({"text": "note en clair"})).await.0,
+            StatusCode::OK
+        );
+
+        let (_, gb_entry) = call(
+            &pre_app,
+            "POST",
+            &format!("/api/users/{}/guestbook", alice.id),
+            &bob.token,
+            json!({"body": "salut en clair"}),
+        )
+        .await;
+        let gb_id = gb_entry["id"].as_i64().unwrap();
+
+        // Alice and Bob chat with an image and a pin, then unfriend so the 1:1 is locked.
+        let chat = direct(&pre_app, &alice.token, bob.id).await.1["id"].as_i64().unwrap();
+        let (_, msg_pic) = upload(&pre_app, &alice.token, "image/png", &png(16, 16)).await;
+        let msg_pic_id = msg_pic["id"].as_str().unwrap().to_string();
+        let (_, m1) = say(&pre_app, &alice.token, &json!(chat), json!({"body": "photo", "media_id": msg_pic_id})).await;
+        let (_, m2) = say(&pre_app, &bob.token, &json!(chat), json!({"body": "réponse", "media_id": null})).await;
+        assert_eq!(
+            call(&pre_app, "PUT", &format!("/api/conversations/{chat}/pin"), &bob.token, json!({"message_id": m1["id"]})).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(call(&pre_app, "DELETE", &format!("/api/friends/{}", bob.id), &alice.token, Value::Null).await.0, StatusCode::NO_CONTENT);
+
+        // Carol also leaves plaintext behind (never migrated by her app).
+        let (_, carol_pic) = upload(&pre_app, &carol, "image/png", &png(12, 12)).await;
+        let carol_pic_id = carol_pic["id"].as_str().unwrap().to_string();
+        assert_eq!(call(&pre_app, "PUT", "/api/me", &carol, json!({"display_name": "Carol", "bio": "bio carol"})).await.0, StatusCode::OK);
+        assert_eq!(call(&pre_app, "PUT", "/api/notes", &carol, json!({"text": "note carol"})).await.0, StatusCode::OK);
+        let carol_chat = direct(&pre_app, &carol, alice.id).await.1["id"].as_i64().unwrap();
+        say(&pre_app, &carol, &json!(carol_chat), json!({"body": "vieux msg", "media_id": carol_pic_id})).await;
+
+        // Activate 0.7.0 cutover: legacy write routes become read-only (410 Gone).
+        std::sync::Arc::make_mut(&mut state.config).min_app_version = "0.7.0".into();
+        let app = api::router(state.clone());
+        let vcall = |method: &str, uri: &str, token: &str, body: Value| {
+            let app = app.clone();
+            let method = method.to_string();
+            let auth = format!("Bearer {token}");
+            let uri = uri.to_string();
+            async move {
+                let req = Request::builder()
+                    .method(method.as_str())
+                    .uri(&uri)
+                    .header("authorization", auth)
+                    .header("x-app-version", "0.7.0")
+                    .header("content-type", "application/json")
+                    .body(Body::from(if body.is_null() { String::new() } else { body.to_string() }))
+                    .unwrap();
+                let (st, bytes) = send(&app, req).await;
+                (st, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+            }
+        };
+
+        assert_eq!(vcall("POST", &format!("/api/conversations/{carol_chat}/messages"), &carol, json!({"body": "non"})).await.0, StatusCode::GONE);
+        assert_eq!(vcall("PUT", "/api/notes", &carol, json!({"text": "non"})).await.0, StatusCode::GONE);
+        assert_eq!(vcall("POST", "/api/stories", &carol, json!({"media_id": "x"})).await.0, StatusCode::GONE);
+        assert_eq!(vcall("POST", "/api/stickers", &carol, json!({"media_id": "x"})).await.0, StatusCode::GONE);
+        assert_eq!(vcall("POST", &format!("/api/users/{carol_id}/guestbook"), &alice.token, json!({"body": "non"})).await.0, StatusCode::GONE);
+        assert_eq!(vcall("PUT", "/api/me", &carol, json!({"display_name": "Carol", "bio": "interdit"})).await.0, StatusCode::GONE);
+        assert_eq!(vcall("PUT", "/api/me", &carol, json!({"display_name": "Carol 2"})).await.0, StatusCode::OK);
+
+        // Alice checks legacy status.
+        let (st, status) = vcall("GET", "/api/legacy/status", &alice.token, Value::Null).await;
+        assert_eq!(st, StatusCode::OK, "{status}");
+        assert_eq!(status["has_profile"], true);
+        assert_eq!(status["has_note"], true);
+        assert_eq!(status["stickers"], 1);
+        assert_eq!(status["stories"].as_array().unwrap().len(), 1);
+        assert_eq!(status["guestbook"].as_array().unwrap().len(), 1);
+        assert_eq!(status["conversations"], json!([chat, carol_chat]));
+        let cutoff = status["cutoff_at"].as_i64().unwrap();
+
+        // Alice claims the locked conversation; Bob cannot double-claim or import.
+        let (_, claimed) = vcall("POST", &format!("/api/legacy/conversations/{chat}/claim"), &alice.token, Value::Null).await;
+        assert_eq!(claimed["claimed"], true);
+        let (_, bob_claim) = vcall("POST", &format!("/api/legacy/conversations/{chat}/claim"), &bob.token, Value::Null).await;
+        assert_eq!(bob_claim["claimed"], false);
+        assert_eq!(
+            vcall("POST", &format!("/api/legacy/conversations/{chat}/import"), &bob.token, json!({"events": []})).await.0,
+            StatusCode::CONFLICT
+        );
+
+        let (_, page) = vcall("GET", &format!("/api/legacy/conversations/{chat}/messages"), &alice.token, Value::Null).await;
+        assert_eq!(page["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(page["pinned"]["message_id"], m1["id"]);
+
+        // Alice sets epoch 1, uploads encrypted blob, imports the 2 messages and finishes.
+        let secret = ConversationSecret::generate(chat, 1);
+        assert_eq!(vcall("PUT", &format!("/api/conversations/{chat}/delivery"), &alice.token, delivery(&secret)).await.0, StatusCode::NO_CONTENT);
+        let (_, enc_pic) = upload_blob(&app, &alice.token, crypto::media::encrypt(b"img").1).await;
+        let enc_pic_id = enc_pic["id"].as_str().unwrap().to_string();
+        let mut group = OutboundGroup::new(chat, alice.id, alice.device.device_id(), now_ms());
+        let b1 = crypto::b64(&group.encrypt(&secret, b"m1").unwrap());
+        let b2 = crypto::b64(&group.encrypt(&secret, b"m2").unwrap());
+        let batch = json!({
+            "events": [
+                {"created_at": m1["created_at"], "blob": b1, "refs": [enc_pic_id]},
+                {"created_at": m2["created_at"], "blob": b2, "refs": []},
+            ],
+            "done": false,
+        });
+        let (st, imported) = vcall("POST", &format!("/api/legacy/conversations/{chat}/import"), &alice.token, batch).await;
+        assert_eq!(st, StatusCode::OK, "{imported}");
+        assert_eq!(imported["ids"].as_array().unwrap().len(), 2);
+        assert_eq!(vcall("POST", &format!("/api/legacy/conversations/{chat}/done"), &alice.token, Value::Null).await.0, StatusCode::NO_CONTENT);
+
+        // Plaintext messages and media of `chat` are gone; system pin line stays; events remain.
+        let (_, left_msgs) = vcall("GET", &format!("/api/conversations/{chat}/messages"), &alice.token, Value::Null).await;
+        assert!(left_msgs.as_array().unwrap().iter().all(|m| !m["system"].is_null()));
+        assert_eq!(get_raw(&app, &format!("/api/media/{msg_pic_id}")).await.0, StatusCode::NOT_FOUND);
+        let (_, evs) = vcall("GET", &format!("/api/conversations/{chat}/events"), &alice.token, Value::Null).await;
+        assert_eq!(evs.as_array().unwrap().len(), 2);
+        assert_eq!(evs[0]["counts"], false);
+
+        // Alice seals her note, archived story, guestbook entry and profile, and deletes legacy sticker.
+        let (_, story_blob) = upload_blob(&app, &alice.token, crypto::media::encrypt(b"story").1).await;
+        let story_blob_id = story_blob["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            vcall("PUT", "/api/legacy/note/sealed", &alice.token, json!({"blob": sealed_blob(1, "note"), "refs": []})).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            vcall("PUT", &format!("/api/legacy/stories/{story_id}/sealed"), &alice.token, json!({"blob": sealed_blob(1, "story"), "refs": [story_blob_id]})).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(get_raw(&app, &format!("/api/media/{story_pic_id}")).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            vcall("PUT", &format!("/api/legacy/guestbook/{gb_id}/sealed"), &alice.token, json!({"blob": sealed_blob(1, "gb"), "refs": []})).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            vcall("PUT", "/api/me/sealed", &alice.token, json!({"blob": sealed_blob(1, "profil"), "refs": [], "guestbook_open": true})).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(get_raw(&app, &format!("/api/media/{banner_id}")).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(vcall("DELETE", &format!("/api/stickers/{sticker_id}"), &alice.token, Value::Null).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(get_raw(&app, &format!("/api/media/{st_media_id}")).await.0, StatusCode::NOT_FOUND);
+
+        let (_, after_alice) = vcall("GET", "/api/legacy/status", &alice.token, Value::Null).await;
+        assert_eq!(after_alice["has_profile"], false);
+        assert_eq!(after_alice["has_note"], false);
+        assert_eq!(after_alice["stickers"], 0);
+        assert_eq!(after_alice["stories"], json!([]));
+        assert_eq!(after_alice["guestbook"], json!([]));
+        assert_eq!(after_alice["conversations"], json!([carol_chat]));
+
+        // Before 30 days: Carol's unmigrated plaintext is still waiting.
+        crate::legacy::wipe_expired(&state, cutoff - 1).await.unwrap();
+        let (_, before_wipe) = vcall("GET", "/api/legacy/status", &carol, Value::Null).await;
+        assert_eq!(before_wipe["conversations"], json!([carol_chat]));
+
+        // At 30 days: Carol's plaintext is wiped; Alice's encrypted content survives.
+        crate::legacy::wipe_expired(&state, cutoff).await.unwrap();
+        let (_, after_wipe) = vcall("GET", "/api/legacy/status", &carol, Value::Null).await;
+        assert_eq!(after_wipe["conversations"], json!([]));
+        assert_eq!(after_wipe["has_profile"], false);
+        assert_eq!(after_wipe["has_note"], false);
+        assert_eq!(get_raw(&app, &format!("/api/media/{carol_pic_id}")).await.0, StatusCode::NOT_FOUND);
+
+        let (_, kept_events) = vcall("GET", &format!("/api/conversations/{chat}/events"), &alice.token, Value::Null).await;
+        assert_eq!(kept_events.as_array().unwrap().len(), 2);
+        let (_, kept_arch) = vcall("GET", "/api/stories/archive", &alice.token, Value::Null).await;
+        assert_eq!(kept_arch["stories"][0]["sealed"], sealed_blob(1, "story"));
+        let (_, kept_gb) = vcall("GET", &format!("/api/users/{}/guestbook", alice.id), &alice.token, Value::Null).await;
+        assert_eq!(kept_gb[0]["sealed"], sealed_blob(1, "gb"));
+    }
 }

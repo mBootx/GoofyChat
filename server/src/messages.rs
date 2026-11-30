@@ -137,6 +137,7 @@ impl From<MessageRow> for Message {
             note: r.note_quote.and_then(|json| serde_json::from_str(&json).ok()),
             temp_file,
             system: r.system.and_then(|json| serde_json::from_str(&json).ok()),
+            imported: false,
         }
     }
 }
@@ -275,6 +276,9 @@ pub async fn pin(
     Path(id): Path<i64>,
     Json(input): Json<PinMessage>,
 ) -> Result<StatusCode> {
+    if state.e2ee_cutover() {
+        return Err(crate::legacy::retired());
+    }
     let members = require_member(&state, id, user.id).await?;
     require_open(&state, id, &members, user.id).await?;
     if !state.allow(user.id.to_string(), "pin", 30, Duration::from_secs(60)) {
@@ -378,6 +382,22 @@ pub async fn history(
     Ok(Json(with_reactions(&state, rows).await?))
 }
 
+/// Chronological batch of pre-E2EE plaintext messages (excluding deleted and system rows)
+/// for `GET /api/legacy/conversations/{id}/messages`.
+pub async fn legacy_page(state: &AppState, conversation: i64, after: i64, limit: i64) -> Result<Vec<Message>> {
+    let sql = format!(
+        "{SELECT} WHERE m.conversation_id = ? AND m.system IS NULL AND m.deleted = 0 AND m.id > ?
+         ORDER BY m.id ASC LIMIT ?"
+    );
+    let rows: Vec<MessageRow> = sqlx::query_as(&sql)
+        .bind(conversation)
+        .bind(after)
+        .bind(limit)
+        .fetch_all(&state.db)
+        .await?;
+    with_reactions(state, rows).await
+}
+
 fn slow_down() -> Error {
     Error(StatusCode::TOO_MANY_REQUESTS, "Doucement ! Patientez un instant.".into())
 }
@@ -411,6 +431,9 @@ pub async fn send(
     Path(id): Path<i64>,
     Json(input): Json<NewMessage>,
 ) -> Result<Json<Message>> {
+    if state.e2ee_cutover() {
+        return Err(crate::legacy::retired());
+    }
     let members = require_member(&state, id, user.id).await?;
     require_open(&state, id, &members, user.id).await?;
     let body = input.body.trim().to_string();
@@ -545,6 +568,9 @@ pub async fn edit(
     Path(id): Path<i64>,
     Json(input): Json<EditMessage>,
 ) -> Result<Json<Message>> {
+    if state.e2ee_cutover() {
+        return Err(crate::legacy::retired());
+    }
     let (conversation, sender, members) = visible(&state, id, user.id).await?;
     if sender != user.id {
         return Err(Error(StatusCode::FORBIDDEN, "Vous ne pouvez modifier que vos messages.".into()));
@@ -667,6 +693,9 @@ pub async fn react(
     Path(id): Path<i64>,
     Json(input): Json<React>,
 ) -> Result<StatusCode> {
+    if state.e2ee_cutover() {
+        return Err(crate::legacy::retired());
+    }
     let (conversation, _, members) = visible(&state, id, user.id).await?;
     require_open(&state, conversation, &members, user.id).await?;
     if !state.allow(user.id.to_string(), "reaction", 60, Duration::from_secs(60)) {

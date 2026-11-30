@@ -5,6 +5,8 @@ edition = "2021"
 
 [dependencies]
 proto = { path = "../proto" }
+# End-to-end encryption (docs/plan-e2ee.md).
+crypto = { path = "../crypto" }
 dioxus = { version = "0.7", default-features = false, features = ["launch", "web", "macro", "html", "signals", "hooks", "mounted"] }
 gloo-net = { version = "0.6", default-features = false, features = ["http", "json"] }
 gloo-timers = { version = "0.3", features = ["futures"] }

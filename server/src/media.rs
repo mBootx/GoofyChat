@@ -97,10 +97,12 @@ pub async fn upload(
     Ok(Json(Media { id, mime, name, size: size as i64 }))
 }
 
-/// Bytes the user may still store: the smaller of their quota and the server's.
+/// Bytes the user may still store: the smaller of their quota and the server's. Legacy
+/// media and E2EE blobs count together.
 pub async fn remaining(state: &AppState, user: i64) -> Result<u64> {
     let (mine, total): (i64, i64) = sqlx::query_as(
-        "SELECT COALESCE(SUM(CASE WHEN owner_id = ? THEN size END), 0), COALESCE(SUM(size), 0) FROM media",
+        "SELECT COALESCE(SUM(CASE WHEN owner_id = ?1 THEN size END), 0), COALESCE(SUM(size), 0)
+         FROM (SELECT owner_id, size FROM media UNION ALL SELECT owner_id, size FROM blobs)",
     )
     .bind(user)
     .fetch_one(&state.db)
@@ -194,6 +196,7 @@ pub async fn store(state: &AppState, owner: i64, mime: &str, name: &str, bytes: 
 /// Deletes expired sessions, failed stories, uploads never used, and stray files.
 pub async fn cleanup(state: &AppState) -> Result<()> {
     let day = 24 * 3600 * 1000;
+    crate::legacy::cleanup(state).await?;
     sqlx::query("DELETE FROM sessions WHERE created_at <= ?")
         .bind(now_ms() - crate::auth::SESSION_MS)
         .execute(&state.db)
@@ -203,6 +206,16 @@ pub async fn cleanup(state: &AppState) -> Result<()> {
     .bind(now_ms() - day)
     .execute(&state.db)
     .await?;
+    crate::sealed::cleanup(state).await?;
+    crate::blobs::cleanup(state).await?;
+    sqlx::query("DELETE FROM to_device WHERE created_at < ?")
+        .bind(now_ms() - proto::e2ee::limits::TO_DEVICE_TTL_MS)
+        .execute(&state.db)
+        .await?;
+    sqlx::query("DELETE FROM device_links WHERE expires_at <= ?")
+        .bind(now_ms())
+        .execute(&state.db)
+        .await?;
     let mut files = tokio::fs::read_dir(state.config.data_dir.join("media")).await?;
     while let Some(file) = files.next_entry().await? {
         // Recent files may still be uploading.
@@ -211,7 +224,7 @@ pub async fn cleanup(state: &AppState) -> Result<()> {
             continue;
         }
         let id = file.file_name().to_string_lossy().into_owned();
-        let known = sqlx::query("SELECT 1 FROM media WHERE id = ?")
+        let known = sqlx::query("SELECT 1 FROM media WHERE id = ?1 UNION ALL SELECT 1 FROM blobs WHERE id = ?1")
             .bind(&id)
             .fetch_optional(&state.db)
             .await?;
@@ -258,14 +271,23 @@ pub async fn serve(state: &AppState, id: &str, request: Request, cache: &'static
         .await?;
     let (mime,) = mime.ok_or_else(not_found)?;
     // The id was found in the database, so it is a hex string we generated.
-    let path = state.config.data_dir.join("media").join(id);
+    serve_file(state.config.data_dir.join("media").join(id), &mime, request, cache).await
+}
+
+/// Serves a file with Range support, the given mime and `nosniff`.
+pub async fn serve_file(
+    path: std::path::PathBuf,
+    mime: &str,
+    request: Request,
+    cache: &'static str,
+) -> Result<Response> {
     let mut response = ServeFile::new(path)
         .oneshot(request)
         .await
         .map_err(crate::error::internal)?
         .into_response();
     let headers = response.headers_mut();
-    if let Ok(v) = HeaderValue::from_str(&mime) {
+    if let Ok(v) = HeaderValue::from_str(mime) {
         headers.insert(header::CONTENT_TYPE, v);
     }
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));

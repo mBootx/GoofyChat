@@ -3,6 +3,7 @@
 //! `chat/composer.rs`.
 
 mod bubble;
+mod colors;
 mod composer;
 mod members;
 mod pins;
@@ -41,15 +42,14 @@ extern "C" {
     async fn copy_text(text: &str) -> Result<JsValue, JsValue>;
 }
 
+pub(crate) use bubble::mention_runs;
+
+/// Sends a message, end-to-end encrypted (`e2ee::send_message`).
 pub(crate) async fn post_message(ctx: Ctx, id: i64, message: NewMessage) -> bool {
-    let path = format!("/api/conversations/{id}/messages");
-    match api::post::<_, Message>(&ctx.token(), &path, &message).await {
-        Ok(message) => {
-            ctx.push_message(message);
-            true
-        }
+    match crate::e2ee::send_message(ctx, id, message).await {
+        Ok(()) => true,
         Err(e) => {
-            ctx.fail(e);
+            ctx.notify(e);
             false
         }
     }
@@ -114,15 +114,13 @@ pub fn row_status(conversation: &Conversation, me: i64) -> Option<String> {
 }
 
 /// Loads the page of messages before the first one shown. False when nothing was added.
-async fn load_older(mut ctx: Ctx, id: i64, mut exhausted: Signal<bool>) -> bool {
-    let Some(first) = ctx.messages.peek().first().map(|m| m.id) else { return false };
-    let path = format!("/api/conversations/{id}/messages?before={first}");
-    match api::get::<Vec<Message>>(&ctx.token(), &path).await {
-        Ok(mut list) => {
-            exhausted.set(list.len() < 50);
-            let added = !list.is_empty();
-            list.extend(ctx.messages.peek().iter().cloned());
-            ctx.messages.set(list);
+async fn load_older(ctx: Ctx, id: i64, mut exhausted: Signal<bool>) -> bool {
+    if ctx.messages.peek().is_empty() {
+        return false;
+    }
+    match crate::e2ee::load_older(ctx, id).await {
+        Ok((added, done)) => {
+            exhausted.set(done);
             added
         }
         Err(e) => {
@@ -413,6 +411,14 @@ pub fn Chat(id: i64) -> Element {
                         onclick: { let (t, p) = (title.clone(), call_photo.clone()); move |_| js::start_call_with(id as f64, &t, true, &p, call_peer) },
                         Icon { name: "video" } }
                 }
+                if group && conversation.is_some() {
+                    button { class: "icon", title: "Appel de groupe",
+                        onclick: { let t = title.clone(); move |_| js::start_group_call(id as f64, &t, false) },
+                        Icon { name: "phone" } }
+                    button { class: "icon", title: "Appel vidéo de groupe",
+                        onclick: { let t = title.clone(); move |_| js::start_group_call(id as f64, &t, true) },
+                        Icon { name: "video" } }
+                }
                 if wide {
                     button { class: if side_open { "icon side-toggle on" } else { "icon side-toggle" },
                         title: if group { "Membres" } else { "Profil" },
@@ -432,12 +438,23 @@ pub fn Chat(id: i64) -> Element {
                 if messages.is_empty() {
                     div { class: "empty", "Dites bonjour 👋" }
                 }
-                for m in messages {
+                for (index, m) in messages.iter().cloned().enumerate() {
                     {
                         let day = ui::day(m.created_at);
                         let new_day = day != last_day;
                         last_day = day.clone();
                         let mine = m.sender.id == me;
+                        // Groups: others' messages get their color and, at the end of a
+                        // run from the same person, their photo.
+                        let in_group = group && !mine && m.system.is_none();
+                        let color = conversation
+                            .as_ref()
+                            .filter(|_| in_group)
+                            .map(|c| colors::color_of(c, m.sender.id))
+                            .unwrap_or_default();
+                        let last_of_run = messages.get(index + 1).map_or(true, |next| {
+                            next.sender.id != m.sender.id || next.system.is_some() || ui::day(next.created_at) != day
+                        });
                         let status = conversation
                             .as_ref()
                             .filter(|_| mine && !m.deleted)
@@ -452,6 +469,18 @@ pub fn Chat(id: i64) -> Element {
                                 }
                                 if m.system.is_some() {
                                     pins::SystemLine { message: m.clone(), on_jump: jump }
+                                } else if in_group {
+                                    div { class: "group-row",
+                                        if last_of_run {
+                                            button { class: "group-avatar", title: "{m.sender.display_name}",
+                                                onclick: { let user = m.sender.id; move |_| ctx.open(Screen::Profile(user)) },
+                                                UserAvatar { user: m.sender.clone(), small: true }
+                                            }
+                                        } else {
+                                            div { class: "group-avatar spacer" }
+                                        }
+                                        Bubble { message: m.clone(), group, status, members: members.clone(), lifted, heart: pop, locked, color }
+                                    }
                                 } else {
                                     Bubble { message: m.clone(), group, status, members: members.clone(), lifted, heart: pop, locked }
                                 }
@@ -470,6 +499,9 @@ pub fn Chat(id: i64) -> Element {
             }
             if uploading() {
                 div { class: "status", "Envoi en cours…" }
+            }
+            if let Some(c) = conversation.as_ref() {
+                crate::e2ee::KeyChangeBanner { members: c.members.iter().filter(|u| u.id != me).cloned().collect::<Vec<_>>() }
             }
             if let Some(user) = blocked {
                 div { class: "status",
@@ -575,6 +607,9 @@ fn ConversationMenu(conversation: Conversation, on_close: EventHandler<()>) -> E
                                 button { class: "person-name", title: "Voir le profil",
                                     onclick: move |_| { on_close.call(()); ctx.open(Screen::Profile(user)); },
                                     Name { user: u.clone() }
+                                }
+                                if conversation.is_group {
+                                    colors::MemberColor { conversation: conversation.clone(), user }
                                 }
                                 button { class: "link", onclick: move |_| set_blocked(ctx, user, !is_blocked),
                                     if is_blocked { "Débloquer" } else { "Bloquer" }

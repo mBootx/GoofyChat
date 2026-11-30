@@ -4,7 +4,7 @@ set -eu
 
 rm -rf /work/project-windows
 mkdir -p /work/project-windows
-cp -r /src/app /src/proto /work/project-windows/
+cp -r /src/app /src/proto /src/crypto /work/project-windows/
 cd /work/project-windows/app
 
 trunk build --release

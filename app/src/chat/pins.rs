@@ -17,6 +17,16 @@ const MAX_PAGES: usize = 10;
 /// Pins `message` in the conversation, or unpins with none. The server answers with
 /// events, which refresh the conversation list.
 pub fn set_pin(ctx: Ctx, conversation: i64, message: Option<i64>) {
+    // Encrypted messages (and unpinning once E2EE is ready) go through an event.
+    let event = crate::e2ee::ready()
+        || match message {
+            Some(id) => crate::e2ee::is_event(id),
+            None => crate::e2ee::event_pinned(conversation),
+        };
+    if event {
+        crate::e2ee::pin(ctx, conversation, message);
+        return;
+    }
     spawn_forever(async move {
         let path = format!("/api/conversations/{conversation}/pin");
         if let Err(e) = api::put_unit(&ctx.token(), &path, &PinMessage { message_id: message }).await {

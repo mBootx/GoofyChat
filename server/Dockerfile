@@ -2,6 +2,8 @@
 FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY proto proto
+# Only for the tests (dev-dependency): the server never links it.
+COPY crypto crypto
 COPY server server
 WORKDIR /src/server
 # The tests must pass for the image to build.

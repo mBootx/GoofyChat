@@ -30,6 +30,7 @@ struct NoteRow {
     v_size: Option<i64>,
     created_at: i64,
     expires_at: i64,
+    sealed: String,
 }
 
 fn select() -> String {
@@ -38,7 +39,7 @@ fn select() -> String {
            n.track_id, n.track_title, n.track_artist, n.track_album, n.track_duration, n.track_cover,
            n.sticker_media, sf.mime AS s_mime, sf.name AS s_name, sf.size AS s_size,
            n.video_media, vf.mime AS v_mime, vf.name AS v_name, vf.size AS v_size,
-           n.created_at, n.expires_at
+           n.created_at, n.expires_at, n.sealed
          FROM notes n JOIN users u ON u.id = n.user_id
          LEFT JOIN media sf ON sf.id = n.sticker_media
          LEFT JOIN media vf ON vf.id = n.video_media"
@@ -62,6 +63,7 @@ fn entry_of(state: &AppState, r: NoteRow) -> NoteEntry {
         video: media_of(r.video_media, r.v_mime, r.v_name, r.v_size),
         created_at: r.created_at,
         expires_at: r.expires_at,
+        sealed: Some(r.sealed).filter(|s| !s.is_empty()),
     };
     NoteEntry { user, note }
 }
@@ -73,6 +75,10 @@ async fn live_note(state: &AppState, user: i64) -> Result<Option<NoteRow>> {
         .bind(now_ms())
         .fetch_optional(&state.db)
         .await?)
+}
+
+pub(crate) async fn live_entry(state: &AppState, user: i64) -> Result<Option<NoteEntry>> {
+    Ok(live_note(state, user).await?.map(|r| entry_of(state, r)))
 }
 
 /// `GET /api/notes`: the caller's own live note first, then friends' live notes, newest first.
@@ -102,6 +108,9 @@ pub fn normalize_text(input: &str) -> Option<String> {
 
 /// `PUT /api/notes`: posts or replaces the caller's note.
 pub async fn put(State(state): State<AppState>, Auth(me): Auth, Json(input): Json<NewNote>) -> Result<Json<NoteEntry>> {
+    if state.e2ee_cutover() {
+        return Err(crate::legacy::retired());
+    }
     let text = normalize_text(&input.text).ok_or_else(|| bad("Une note fait 100 caractères et 3 lignes au plus."))?;
     let attachments =
         [input.track_id.is_some(), input.sticker_id.is_some(), input.video_media_id.is_some()].iter().filter(|a| **a).count();
@@ -152,7 +161,7 @@ pub async fn put(State(state): State<AppState>, Auth(me): Auth, Json(input): Jso
            track_album = excluded.track_album, track_duration = excluded.track_duration,
            track_cover = excluded.track_cover, sticker_media = excluded.sticker_media,
            video_media = excluded.video_media, created_at = excluded.created_at,
-           expires_at = excluded.expires_at",
+           expires_at = excluded.expires_at, sealed = ''",
     )
     .bind(me.id)
     .bind(&text)
@@ -192,6 +201,7 @@ pub async fn delete(State(state): State<AppState>, Auth(me): Auth) -> Result<Sta
         for file in [sticker, video].into_iter().flatten() {
             media::discard(&state, &file).await?;
         }
+        crate::sealed::drop_refs(&state, "note", me.id).await?;
         state.send(&friends::self_and_friends(&state, me.id).await?, &ServerEvent::NoteGone { user_id: me.id });
     }
     Ok(StatusCode::NO_CONTENT)
@@ -199,15 +209,16 @@ pub async fn delete(State(state): State<AppState>, Auth(me): Auth) -> Result<Sta
 
 /// Deletes the notes expired at `now`, and their videos (stickers stay in libraries).
 pub async fn expire(state: &AppState, now: i64) -> Result<()> {
-    let removed: Vec<(Option<String>, Option<String>)> =
-        sqlx::query_as("DELETE FROM notes WHERE expires_at <= ? RETURNING sticker_media, video_media")
+    let removed: Vec<(i64, Option<String>, Option<String>)> =
+        sqlx::query_as("DELETE FROM notes WHERE expires_at <= ? RETURNING user_id, sticker_media, video_media")
             .bind(now)
             .fetch_all(&state.db)
             .await?;
-    for (sticker, video) in removed {
+    for (user, sticker, video) in removed {
         for file in [sticker, video].into_iter().flatten() {
             media::discard(state, &file).await?;
         }
+        crate::sealed::drop_refs(state, "note", user).await?;
     }
     Ok(())
 }

@@ -11,7 +11,7 @@ use dioxus::core::spawn_forever;
 use dioxus::prelude::*;
 use futures_util::StreamExt;
 use gloo_timers::future::TimeoutFuture;
-use proto::{Links, NewMessage, Track};
+use proto::{DowntifyDownload, DowntifyJob, DowntifySong, Links, NewMessage, Track};
 use serde::Deserialize;
 use std::cell::Cell;
 use wasm_bindgen::prelude::*;
@@ -387,6 +387,156 @@ fn TrackSearch(action: &'static str, pending: Option<String>, on_choose: EventHa
                         }
                     },
                 }
+                if results().is_some() && !searching() {
+                    {
+                        let q = query.peek().trim().to_string();
+                        rsx! { Downtify { key: "{q}", query: q, action, busy, on_choose } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Songs missing from the library: searched with Downtify on request, downloaded into
+/// goofysound, then chosen like a library song.
+#[component]
+fn Downtify(query: String, action: &'static str, busy: bool, on_choose: EventHandler<Track>) -> Element {
+    let ctx = use_context::<Ctx>();
+    let mut found = use_signal(|| None::<Vec<DowntifySong>>);
+    let mut loading = use_signal(|| false);
+    let mut error = use_signal(String::new);
+    // The song being downloaded (its url) and how long it has been going.
+    let mut downloading = use_signal(|| None::<String>);
+    let mut waited = use_signal(|| 0u32);
+
+    let search = {
+        let query = query.clone();
+        move |_| {
+            if loading() {
+                return;
+            }
+            loading.set(true);
+            error.set(String::new());
+            let q = query.clone();
+            spawn(async move {
+                let result = api::get::<Vec<DowntifySong>>(&ctx.token(), &format!("/api/downtify/search?q={}", encode(&q))).await;
+                loading.set(false);
+                match result {
+                    Ok(list) => found.set(Some(list)),
+                    Err(f) if f.status == 401 => ctx.fail(f),
+                    Err(f) => error.set(f.message),
+                }
+            });
+        }
+    };
+
+    let mut download = move |song: DowntifySong| {
+        if downloading.peek().is_some() {
+            return;
+        }
+        downloading.set(Some(song.url.clone()));
+        waited.set(0);
+        error.set(String::new());
+        spawn(async move {
+            let body = DowntifyDownload { url: song.url.clone(), title: song.title.clone(), artist: song.artist.clone() };
+            let mut job = match api::post::<_, DowntifyJob>(&ctx.token(), "/api/downtify/download", &body).await {
+                Ok(job) => job,
+                Err(f) => {
+                    downloading.set(None);
+                    return error.set(f.message);
+                }
+            };
+            let path = format!("/api/downtify/jobs/{}", job.id);
+            // A download plus indexing takes up to a few minutes.
+            for tick in 0..150u32 {
+                if job.state != "pending" {
+                    break;
+                }
+                TimeoutFuture::new(2000).await;
+                if let Ok(mut w) = waited.try_write() {
+                    *w = (tick + 1) * 2;
+                } else {
+                    // The sheet was closed: the download goes on on the server.
+                    return;
+                }
+                match api::get::<DowntifyJob>(&ctx.token(), &path).await {
+                    Ok(next) => job = next,
+                    Err(f) if f.status == 0 => continue,
+                    Err(f) => {
+                        job.state = "failed".into();
+                        job.error = f.message;
+                    }
+                }
+            }
+            let _ = downloading.try_write().map(|mut d| *d = None);
+            match (job.state.as_str(), job.track) {
+                ("done", Some(track)) => on_choose.call(track),
+                ("pending", _) => {
+                    let _ = error.try_write().map(|mut e| *e = "Toujours en cours : réessayez dans un moment.".into());
+                }
+                _ => {
+                    let message = if job.error.is_empty() { "Le téléchargement a échoué.".to_string() } else { job.error };
+                    let _ = error.try_write().map(|mut e| *e = message);
+                }
+            }
+        });
+    };
+
+    let current = downloading();
+    rsx! {
+        div { class: "downtify",
+            match found() {
+                None => rsx! {
+                    button { class: "downtify-search", disabled: loading() || busy, onclick: search,
+                        Icon { name: "download" }
+                        span {
+                            b { "Pas dans la bibliothèque ?" }
+                            small { "Chercher « {query} » sur Internet et le télécharger" }
+                        }
+                        if loading() { span { class: "spinner" } }
+                    }
+                },
+                Some(list) if list.is_empty() => rsx! {
+                    div { class: "sheet-note", "Rien trouvé sur Internet pour « {query} »." }
+                },
+                Some(list) => rsx! {
+                    div { class: "random-head", span { "Sur Internet" } }
+                    for song in list {
+                        {
+                            let mine = current.as_deref() == Some(song.url.as_str());
+                            let chosen = song.clone();
+                            rsx! {
+                                div { key: "{song.url}", class: if mine { "music-row downtify-row playing" } else { "music-row downtify-row" },
+                                    div { class: "cover downtify-cover",
+                                        if !song.cover_url.is_empty() {
+                                            img { src: "{song.cover_url}", alt: "", loading: "lazy", referrerpolicy: "no-referrer" }
+                                        } else {
+                                            Icon { name: "music" }
+                                        }
+                                    }
+                                    div { class: "music-info",
+                                        div { class: "music-title", title: "{song.title}", "{song.title}" }
+                                        div { class: "music-meta",
+                                            span { "{song.artist}" }
+                                            if !song.album.is_empty() {
+                                                span { class: "music-album", " · {song.album}" }
+                                            }
+                                        }
+                                    }
+                                    span { class: "music-duration", "{clock(song.duration as f64)}" }
+                                    button { class: "send-track", disabled: busy || current.is_some(),
+                                        onclick: move |_| download(chosen.clone()),
+                                        if mine { "Téléchargement… {waited}s" } else { "Télécharger et {action.to_lowercase()}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+            if !error().is_empty() {
+                div { class: "sheet-note error-note", "{error}" }
             }
         }
     }
@@ -405,7 +555,7 @@ pub fn MusicSheet(id: i64, reply_to: Option<i64>, on_close: EventHandler<bool>) 
         }
         sending.set(Some(track.id.clone()));
         spawn(async move {
-            let message = NewMessage { body: String::new(), media_id: None, reply_to, track_id: Some(track.id.clone()), ..Default::default() };
+            let message = NewMessage { body: String::new(), media_id: None, reply_to, track_id: Some(track.id.clone()), track: Some(track.clone()), ..Default::default() };
             if chat::post_message(ctx, id, message).await {
                 on_close.call(true);
             } else {

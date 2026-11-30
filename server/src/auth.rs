@@ -29,12 +29,14 @@ pub fn random_hex(bytes: usize) -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn token_hash(token: &str) -> String {
+/// SHA-256 as lowercase hex: session tokens, and the E2EE delivery tokens and delete
+/// secrets (the app's `crypto::sha256_hex` gives the same).
+pub fn token_hash(token: &str) -> String {
     Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Client address as set by the reverse proxy. The port is not exposed publicly.
-fn client_ip(headers: &HeaderMap) -> String {
+pub fn client_ip(headers: &HeaderMap) -> String {
     let ip = headers
         .get("x-real-ip")
         .and_then(|v| v.to_str().ok())
@@ -140,6 +142,38 @@ impl FromRequestParts<AppState> for Auth {
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self> {
         Ok(Auth(user_for_token(state, bearer(&parts.headers)?).await?))
+    }
+}
+
+/// Extractor for the authenticated user and the E2EE device their session published
+/// (none before `POST /api/keys/devices`).
+pub struct AuthDevice {
+    pub user: User,
+    pub device: Option<String>,
+    pub token_hash: String,
+}
+
+impl AuthDevice {
+    /// The session's device, or 400 when it has not published one yet.
+    pub fn require_device(&self) -> Result<&str> {
+        self.device
+            .as_deref()
+            .ok_or_else(|| bad("Cet appareil n'a pas encore ses clés de chiffrement."))
+    }
+}
+
+impl FromRequestParts<AppState> for AuthDevice {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self> {
+        let token = bearer(&parts.headers)?;
+        let user = user_for_token(state, token).await?;
+        let hash = token_hash(token);
+        let (device,): (Option<String>,) = sqlx::query_as("SELECT device_id FROM sessions WHERE token_hash = ?")
+            .bind(&hash)
+            .fetch_one(&state.db)
+            .await?;
+        Ok(AuthDevice { user, device, token_hash: hash })
     }
 }
 

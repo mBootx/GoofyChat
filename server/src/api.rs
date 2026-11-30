@@ -3,11 +3,13 @@
 use crate::{
     account,
     auth::{self, now_ms, Auth, UserRow, USER_COLS},
+    blobs, downtify,
     error::{bad, not_found, Error, Result},
-    friends, internal, links, media, messages, music, notes, photos, profiles,
+    events, friends, internal, keys, legacy, links, media, messages, music, notes, photos, profiles,
     state::AppState,
-    stickers, stories, temp_files, ws,
+    sealed, stickers, stories, temp_files, version, ws,
 };
+use proto::e2ee::limits as e2ee_limits;
 use axum::{
     extract::{DefaultBodyLimit, Path, State},
     http::StatusCode,
@@ -59,6 +61,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/stickers", get(stickers::list).post(stickers::add))
         .route("/api/stickers/{id}", delete(stickers::remove))
         .route("/api/notes", get(notes::list).put(notes::put).delete(notes::delete))
+        .route("/api/notes/sealed", put(sealed::put_note))
+        .route("/api/stories/sealed", post(sealed::post_story))
+        .route("/api/me/sealed", put(sealed::put_profile))
+        .route("/api/users/{id}/guestbook/sealed", post(sealed::post_guestbook))
+        .route("/api/keys/audience", get(sealed::get_audience).put(sealed::put_audience))
         .route("/api/blocks", get(account::blocked))
         .route("/api/blocks/{id}", put(account::block).delete(account::unblock))
         .route("/api/conversations", get(list_conversations).post(create_conversation))
@@ -82,6 +89,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/links/navidrome", post(links::link_navidrome).delete(links::unlink_navidrome))
         .route("/api/links/photos", post(links::link_photos).delete(links::unlink_photos))
         .route("/api/music/search", get(music::search))
+        .route("/api/downtify/search", get(downtify::search))
+        .route("/api/downtify/download", post(downtify::download))
+        .route("/api/downtify/jobs/{id}", get(downtify::job))
         .route("/api/music/random", get(music::random))
         .route("/api/music/{id}/stream", get(music::stream))
         .route("/api/music/{id}/cover", get(music::cover))
@@ -92,6 +102,63 @@ pub fn router(state: AppState) -> Router {
         .route("/api/photos/import", post(photos::import))
         .route("/api/ice", get(ice))
         .route("/api/ws", get(ws::handler))
+        // ---- E2EE (docs/plan-e2ee.md) ----
+        .route("/api/keys/master", put(keys::put_master))
+        .route("/api/keys/devices", get(keys::list_devices).post(keys::add_device))
+        .route("/api/keys/devices/{device_id}", put(keys::rename_device).delete(keys::delete_device))
+        .route("/api/keys/link", post(keys::create_link))
+        .route(
+            "/api/keys/link/{code_hash}",
+            get(keys::get_link)
+                .put(keys::approve_link)
+                .delete(keys::delete_link)
+                .layer(DefaultBodyLimit::max(e2ee_limits::BACKUP_BYTES + 65_536)),
+        )
+        .route("/api/keys/one-time", get(keys::one_time_count).post(keys::upload_keys))
+        .route("/api/keys/claim", post(keys::claim))
+        .route(
+            "/api/keys/backup",
+            get(keys::get_backup)
+                .put(keys::put_backup)
+                .layer(DefaultBodyLimit::max(e2ee_limits::BACKUP_BYTES + 65_536)),
+        )
+        .route(
+            "/api/keys/account-data",
+            get(keys::get_account_data)
+                .put(keys::put_account_data)
+                .layer(DefaultBodyLimit::max(e2ee_limits::ACCOUNT_DATA_BYTES + 262_144)),
+        )
+        .route("/api/users/{id}/keys", get(keys::user_keys))
+        .route(
+            "/api/to-device",
+            get(keys::fetch_to_device).post(keys::send_to_device).layer(DefaultBodyLimit::max(
+                e2ee_limits::TO_DEVICE_BATCH * e2ee_limits::TO_DEVICE_BYTES + 65_536,
+            )),
+        )
+        .route("/api/blobs", post(blobs::upload).layer(DefaultBodyLimit::max(upload_limit)))
+        .route("/api/blobs/{id}", get(blobs::download).delete(blobs::delete))
+        .route("/api/conversations/{id}/delivery", put(events::set_delivery))
+        .route(
+            "/api/conversations/{id}/events",
+            get(events::history)
+                .post(events::post_event)
+                .layer(DefaultBodyLimit::max(e2ee_limits::EVENT_BYTES + 65_536)),
+        )
+        .route("/api/conversations/{id}/events/read", post(events::mark_read))
+        .route("/api/conversations/{id}/events/{event_id}", delete(events::delete_event))
+        .route("/api/legacy/status", get(legacy::status))
+        .route("/api/legacy/conversations/{id}/claim", post(legacy::claim))
+        .route("/api/legacy/conversations/{id}/messages", get(legacy::conversation_messages))
+        .route(
+            "/api/legacy/conversations/{id}/import",
+            post(legacy::import).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route("/api/legacy/conversations/{id}/done", post(legacy::done))
+        .route("/api/legacy/note/sealed", put(legacy::seal_note))
+        .route("/api/legacy/stories/{id}/sealed", put(legacy::seal_story))
+        .route("/api/legacy/guestbook/{id}/sealed", put(legacy::seal_guestbook))
+        // Refuses apps older than MIN_APP_VERSION (inside CORS, so the 426 is readable).
+        .layer(axum::middleware::from_fn_with_state(state.clone(), version::check))
         // Authentication is a bearer header, never a cookie, so any origin is safe.
         .layer(CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any))
         .with_state(state)
@@ -149,11 +216,15 @@ async fn list_conversations(
     State(state): State<AppState>,
     Auth(user): Auth,
 ) -> Result<Json<Vec<Conversation>>> {
-    let rows: Vec<(i64, String, bool, i64, i64)> = sqlx::query_as(
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(i64, String, bool, i64, i64, i64, bool, i64)> = sqlx::query_as(
         "SELECT c.id, c.name, c.is_group, c.created_at,
            (SELECT COUNT(*) FROM messages x WHERE x.conversation_id = c.id
               AND x.id > me.last_read AND x.sender_id != me.user_id AND x.deleted = 0
-              AND x.system IS NULL)
+              AND x.system IS NULL),
+           c.e2ee_epoch, c.delivery_hash IS NULL,
+           (SELECT COUNT(*) FROM events e WHERE e.conversation_id = c.id
+              AND e.id > me.last_read_event AND e.counts = 1 AND e.deleted = 0)
          FROM conversations c JOIN members me ON me.conversation_id = c.id
          WHERE me.user_id = ?",
     )
@@ -161,7 +232,7 @@ async fn list_conversations(
     .fetch_all(&state.db)
     .await?;
     let mut list = Vec::with_capacity(rows.len());
-    for (id, name, is_group, created_at, unread) in rows {
+    for (id, name, is_group, created_at, unread, epoch, needs_rotation, event_unread) in rows {
         let members: Vec<UserRow> = sqlx::query_as(&format!(
             "SELECT {USER_COLS} FROM members m
              JOIN users u ON u.id = m.user_id WHERE m.conversation_id = ? ORDER BY u.display_name"
@@ -176,13 +247,17 @@ async fn list_conversations(
                 Some(other) => friends::locked_pair(&state, user.id, other.id).await?,
                 None => true,
             };
-        let reads: Vec<(i64, i64)> =
-            sqlx::query_as("SELECT user_id, last_read FROM members WHERE conversation_id = ?")
+        let reads: Vec<(i64, i64, i64)> =
+            sqlx::query_as("SELECT user_id, last_read, last_read_event FROM members WHERE conversation_id = ?")
                 .bind(id)
                 .fetch_all(&state.db)
                 .await?;
         let last_message = messages::last(&state, id).await?;
-        let activity = last_message.as_ref().map_or(created_at, |m| m.created_at);
+        let last_event = events::latest(&state, id).await?;
+        let activity = last_message
+            .as_ref()
+            .map_or(created_at, |m| m.created_at)
+            .max(last_event.as_ref().map_or(0, |e| e.created_at));
         let pinned = messages::pinned_of(&state, id).await?;
         list.push((
             activity,
@@ -194,11 +269,19 @@ async fn list_conversations(
                 last_message,
                 unread,
                 reads: reads
-                    .into_iter()
-                    .map(|(user_id, message_id)| ReadMark { user_id, message_id })
+                    .iter()
+                    .map(|&(user_id, message_id, _)| ReadMark { user_id, message_id })
                     .collect(),
                 locked,
                 pinned,
+                epoch: epoch as u32,
+                needs_rotation,
+                last_event,
+                event_unread,
+                event_reads: reads
+                    .iter()
+                    .map(|&(user_id, _, message_id)| ReadMark { user_id, message_id })
+                    .collect(),
             },
         ));
     }
@@ -324,13 +407,18 @@ async fn leave(
     .await?
     .rows_affected()
         > 0;
-    // Those who stay see who left.
+    // Those who stay see who left, and need a conversation key the leaver does not have.
     let line = if emptied {
         None
     } else {
+        events::revoke(&mut tx, id).await?;
         Some(messages::insert_system(&mut tx, id, user.id, &SystemEvent::Left).await?)
     };
     tx.commit().await?;
+    if !emptied {
+        let remaining: Vec<i64> = members.iter().copied().filter(|&m| m != user.id).collect();
+        events::announce_rotation(&state, &remaining, id);
+    }
     if emptied {
         for (file,) in files {
             media::discard(&state, &file).await?;
@@ -400,9 +488,12 @@ async fn add_members(
         .await?;
     }
     let line = messages::insert_system(&mut tx, id, user.id, &SystemEvent::Added { users }).await?;
+    // The newcomers need a conversation key: the next epoch starts with them.
+    events::revoke(&mut tx, id).await?;
     tx.commit().await?;
     let everyone: Vec<i64> = members.iter().chain(&added).copied().collect();
     state.send(&everyone, &ServerEvent::Conversation { id });
+    events::announce_rotation(&state, &everyone, id);
     let message = messages::announce(&state, &everyone, line).await?;
     Ok(Json(message))
 }

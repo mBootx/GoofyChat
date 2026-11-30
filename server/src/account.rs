@@ -70,6 +70,7 @@ pub async fn block(
     friends::end_calls(&state, user.id, id);
     // Blocking ends the friendship and any pending request, both ways.
     if friends::separate(&state, user.id, id).await? {
+        crate::sealed::ask_rotation(&state, &[user.id, id]).await?;
         state.send(&[user.id, id], &ServerEvent::Friends { notice: None });
         friends::announce_direct(&state, user.id, id).await?;
     }
@@ -182,7 +183,14 @@ pub async fn delete_account(
     state.send(&close, &ServerEvent::Friends { notice: None });
     for (id, mut members) in others {
         members.retain(|&m| m != user.id);
+        // Groups that lost a member need a key the deleted account never had (a no-op
+        // for the one-to-one conversations already gone).
+        sqlx::query("UPDATE conversations SET delivery_hash = NULL WHERE id = ?")
+            .bind(id)
+            .execute(&state.db)
+            .await?;
         state.send(&members, &ServerEvent::Conversation { id });
+        crate::events::announce_rotation(&state, &members, id);
     }
     Ok(StatusCode::NO_CONTENT)
 }
