@@ -26,6 +26,7 @@ docker run --rm --network host --memory 4g --cpu-shares 256 \
     -v goofychat-cargo:/usr/local/cargo/registry \
     -v goofychat-target-linux:/work/target \
     -e CARGO_TARGET_DIR=/work/target \
+    -e PREBUILT_UI="${PREBUILT_UI:-}" \
     goofychat-builder-linux sh /src/build/inside-flatpak-app.sh
 
 docker run --rm --network host --memory 2g --cpu-shares 256 \

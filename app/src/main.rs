@@ -6,6 +6,7 @@ mod changelog;
 mod chat;
 mod decor;
 mod e2ee;
+mod feedback;
 mod fonts;
 mod friends;
 mod home;
@@ -68,6 +69,10 @@ pub enum Screen {
     StoryArchive,
     /// 0.5.0: the caller's sticker library (`stickers::StickerLibrary`).
     Stickers,
+    /// Send feedback, from Réglages (`feedback::FeedbackScreen`).
+    Feedback,
+    /// Admins: feedback received (`feedback::FeedbackInbox`).
+    FeedbackInbox,
 }
 
 /// Full-screen layers above every screen and the tab bar. Opened with
@@ -524,6 +529,7 @@ impl Ctx {
             }
             ServerEvent::Rotate { .. } => self.refresh().await,
             ServerEvent::DeviceLink => e2ee::on_device_link(),
+            ServerEvent::Feedback { from } => feedback::on_feedback(self, from),
             ServerEvent::Outdated => {
                 let msg = "Cette version de Goofy Chat est trop ancienne : installez la mise à jour.";
                 *api::OUTDATED.write() = Some(msg.into());
@@ -579,6 +585,32 @@ fn App() -> Element {
     });
     let mut call = use_signal(call::CallView::default);
     let mut app_ver = use_signal(|| changelog::APP_VERSION.to_string());
+    // Version of a new interface the shell downloaded and can switch to.
+    let mut ui_ready = use_signal(|| None::<String>);
+
+    // Live interface updates: tell the shell this interface started fine, and learn
+    // about a downloaded one (already waiting at startup, or later through the callback).
+    use_hook(move || {
+        spawn(async move {
+            gloo_timers::future::TimeoutFuture::new(3000).await;
+            js::ui_booted();
+        });
+        let (callback, mut versions) = channel();
+        js::on_ui_update(&callback);
+        spawn(async move {
+            while let Some(version) = versions.next().await {
+                if !version.is_empty() {
+                    ui_ready.set(Some(version));
+                }
+            }
+        });
+        spawn(async move {
+            let raw = js::ui_status().await.as_string().unwrap_or_default();
+            if let Some(version) = serde_json::from_str::<UiStatus>(&raw).ok().and_then(|s| s.ready) {
+                ui_ready.set(Some(version));
+            }
+        });
+    });
 
     // First-open-after-update changelog check + version resolution + Rust theme/font/ringtone init.
     use_hook(move || {
@@ -616,6 +648,7 @@ fn App() -> Element {
                 } else if matches!(
                     *ctx.screen.peek(),
                     Screen::New | Screen::Settings | Screen::Profile(_) | Screen::EditProfile | Screen::Friends | Screen::StoryArchive | Screen::Stickers
+                        | Screen::Feedback | Screen::FeedbackInbox
                 ) {
                     js::pop_screen();
                 }
@@ -696,6 +729,8 @@ fn App() -> Element {
             }
         });
         spawn(ctx.refresh());
+        // The admin role may have changed since this session was saved.
+        spawn(feedback::refresh_me(ctx));
     });
 
     let signed_in = ctx.session.read().is_some();
@@ -705,6 +740,7 @@ fn App() -> Element {
     let toast = ctx.toast.read().clone();
     let wide = *ctx.wide.read();
     let update = ctx.update.read().clone();
+    let ui_update = ui_ready.read().clone();
     let overlay = ctx.overlay.read().clone();
     let side_open = *ctx.side_open.read();
     rsx! {
@@ -759,6 +795,8 @@ fn App() -> Element {
             }
             if let Some(found) = update {
                 UpdateBanner { update: found }
+            } else if let Some(version) = ui_update {
+                UiUpdateBanner { version, on_later: move |_| ui_ready.set(None) }
             }
             if !(signed_in && wide) {
                 call::CallOverlay { call, wide }
@@ -784,6 +822,8 @@ fn show_screen(screen: Screen, wide: bool) -> Element {
         Screen::Friends => rsx! { friends::FriendsScreen {} },
         Screen::StoryArchive => rsx! { stories::StoryArchive {} },
         Screen::Stickers => rsx! { stickers::StickerLibrary {} },
+        Screen::Feedback => rsx! { feedback::FeedbackScreen {} },
+        Screen::FeedbackInbox => rsx! { feedback::FeedbackInbox {} },
     }
 }
 
@@ -827,6 +867,51 @@ fn UpdateBanner(update: Update) -> Element {
     }
 }
 
+/// What `ui_status` reports that the page cares about (see `uiStatus` in bridge.js).
+#[derive(Deserialize)]
+struct UiStatus {
+    #[serde(default)]
+    ready: Option<String>,
+}
+
+/// Offers a new interface the shell already downloaded; applying reloads the page.
+#[component]
+fn UiUpdateBanner(version: String, on_later: EventHandler<()>) -> Element {
+    let ctx = use_context::<Ctx>();
+    let mut busy = use_signal(|| false);
+    let apply = move |_| {
+        if busy() {
+            return;
+        }
+        busy.set(true);
+        spawn(async move {
+            // On success the page reloads.
+            if let Err(e) = js::ui_apply().await {
+                busy.set(false);
+                let reason = e.as_string().unwrap_or_default();
+                ctx.notify(format!("Échec de la mise à jour. {reason}"));
+            }
+        });
+    };
+    rsx! {
+        div { class: "update",
+            div { class: "update-icon", ui::Icon { name: "download" } }
+            div { class: "update-text",
+                b { "Nouvelle version de l'interface" }
+                span {
+                    if busy() { "Rechargement…" } else { "Goofy Chat {version} est prête : un instant pour recharger." }
+                }
+            }
+            if !busy() {
+                button { class: "ghost", onclick: move |_| on_later.call(()), "Plus tard" }
+            }
+            button { class: "primary", disabled: busy(), onclick: apply,
+                if busy() { "Rechargement…" } else { "Recharger" }
+            }
+        }
+    }
+}
+
 /// Blocking screen shown when the server requires a newer app (`MIN_APP_VERSION`, HTTP 426).
 #[component]
 fn OutdatedScreen(reason: String) -> Element {
@@ -848,6 +933,11 @@ fn OutdatedScreen(reason: String) -> Element {
         checking.set(true);
         status_msg.set(String::new());
         spawn(async move {
+            // A newer interface may fix this without a new install: apply it right away.
+            let ui = js::ui_check_now().await.as_string().unwrap_or_default();
+            if ui.starts_with("update:") && js::ui_apply().await.is_ok() {
+                return; // the page reloads
+            }
             #[derive(Deserialize)]
             struct Found {
                 status: String,

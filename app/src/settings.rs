@@ -27,6 +27,8 @@ enum Check {
     Checking,
     Latest,
     Found(String),
+    /// A new interface is downloaded and can be applied at once (live update).
+    UiReady(String),
     Downloading,
     Failed,
 }
@@ -47,7 +49,19 @@ fn VersionSettings() -> Element {
             installed.set(v);
         });
     });
-    let version = if installed().is_empty() { crate::changelog::APP_VERSION.to_string() } else { installed() };
+    // The interface is updated live, so its version can differ from the installed shell's.
+    let version = crate::changelog::APP_VERSION;
+    let shell_differs = !installed().is_empty() && installed() != version;
+
+    let reload = move |_| {
+        spawn(async move {
+            // On success the page reloads.
+            if let Err(e) = js::ui_apply().await {
+                let reason = e.as_string().unwrap_or_default();
+                ctx.notify(format!("Échec de la mise à jour. {reason}"));
+            }
+        });
+    };
 
     let check = move |_| {
         if *state.peek() == Check::Checking {
@@ -55,6 +69,9 @@ fn VersionSettings() -> Element {
         }
         state.set(Check::Checking);
         spawn(async move {
+            // A new interface may already be downloaded (or download now).
+            let ui = js::ui_check_now().await.as_string().unwrap_or_default();
+            let ui_ready = ui.strip_prefix("update:").map(str::to_string);
             let raw = js::check_update_now().await.as_string().unwrap_or_default();
             let result = serde_json::from_str::<CheckResult>(&raw).ok();
             let next = match result {
@@ -69,7 +86,11 @@ fn VersionSettings() -> Element {
                 Some(r) if r.status == "downloading" => Check::Downloading,
                 _ => Check::Failed,
             };
-            state.set(next);
+            // The app check never hides a ready interface, unless it found an app update.
+            state.set(match (ui_ready, next) {
+                (Some(v), next) if !matches!(next, Check::Found(_)) => Check::UiReady(v),
+                (_, next) => next,
+            });
         });
     };
 
@@ -79,6 +100,7 @@ fn VersionSettings() -> Element {
         Check::Latest => Some(("ok", "Goofy Chat est à jour.".to_string())),
         Check::Found(v) if v.is_empty() => Some(("new", "Une nouvelle version est disponible.".to_string())),
         Check::Found(v) => Some(("new", format!("La version {v} est disponible."))),
+        Check::UiReady(v) => Some(("new", format!("L'interface {v} est prête."))),
         Check::Downloading => Some(("", "Téléchargement de la mise à jour en cours…".to_string())),
         Check::Failed => Some(("bad", "Vérification impossible. Vérifiez votre connexion et réessayez.".to_string())),
     };
@@ -91,7 +113,13 @@ fn VersionSettings() -> Element {
                 div {
                     div { class: "version-name", "Goofy Chat {version}" }
                     div { class: "hint",
-                        if native() { "Version installée sur cet appareil" } else { "Version web : toujours la plus récente" }
+                        if native() && shell_differs {
+                            "Interface {version} · application {installed}"
+                        } else if native() {
+                            "Version installée sur cet appareil"
+                        } else {
+                            "Version web : toujours la plus récente"
+                        }
                     }
                 }
             }
@@ -102,6 +130,9 @@ fn VersionSettings() -> Element {
                 if native() {
                     button { class: "primary", disabled: state() == Check::Checking, onclick: check,
                         if state() == Check::Checking { "Recherche…" } else { "Rechercher une mise à jour" }
+                    }
+                    if matches!(state(), Check::UiReady(_)) {
+                        button { class: "primary", onclick: reload, "Recharger maintenant" }
                     }
                 }
                 button { class: "ghost", onclick: move |_| ctx.open_overlay(crate::Overlay::Changelog), "Voir les nouveautés" }
@@ -221,6 +252,8 @@ pub fn Settings() -> Element {
                 if ctx.desktop {
                     DesktopSettings {}
                 }
+
+                crate::feedback::FeedbackSettings {}
 
                 VersionSettings {}
 

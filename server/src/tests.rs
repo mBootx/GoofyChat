@@ -23,6 +23,7 @@ async fn app_state(invite_code: &str, fake: &str) -> state::AppState {
 
 async fn app_state_with(invite_code: &str, fake: &str, worker_token: &str) -> state::AppState {
     let data_dir = std::env::temp_dir().join(format!("chat-test-{}", crate::auth::random_hex(8)));
+    let ui_dir = data_dir.join("ui");
     let config = state::Config {
         worker_token: worker_token.into(),
         worker_bind: "127.0.0.1:0".into(),
@@ -39,6 +40,7 @@ async fn app_state_with(invite_code: &str, fake: &str, worker_token: &str) -> st
         photos_folder: state::DEFAULT_PHOTOS_FOLDER.into(),
         min_app_version: String::new(),
         downtify_url: fake.into(),
+        ui_dir,
     };
     state::AppState::new(config).await.unwrap()
 }
@@ -3115,4 +3117,98 @@ mod e2ee {
         let (_, kept_gb) = vcall("GET", &format!("/api/users/{}/guestbook", alice.id), &alice.token, Value::Null).await;
         assert_eq!(kept_gb[0]["sealed"], sealed_blob(1, "gb"));
     }
+}
+
+#[tokio::test]
+async fn feedback_and_admins() {
+    let app = app().await;
+    let (owner, owner_id) = account(&app, "mbootx").await;
+    let (alice, alice_id) = account(&app, "alice").await;
+    let (bob, bob_id) = account(&app, "bob").await;
+    let (_, me) = call(&app, "GET", "/api/me", &owner, Value::Null).await;
+    assert_eq!(me["is_admin"], true, "the owner is an admin from sign-up");
+    let (_, me) = call(&app, "GET", "/api/me", &alice, Value::Null).await;
+    assert!(me.get("is_admin").is_none(), "others are not");
+
+    let empty = json!({"kind": "bug", "body": "   "});
+    assert_eq!(call(&app, "POST", "/api/feedback", &alice, empty).await.0, StatusCode::BAD_REQUEST);
+    let long = json!({"kind": "idea", "body": "x".repeat(proto::limits::FEEDBACK_CHARS + 1)});
+    assert_eq!(call(&app, "POST", "/api/feedback", &alice, long).await.0, StatusCode::BAD_REQUEST);
+    let sent = json!({"kind": "bug", "body": " Ça plante ", "app_version": "0.7.0", "platform": "android"});
+    assert_eq!(call(&app, "POST", "/api/feedback", &alice, sent).await.0, StatusCode::NO_CONTENT);
+
+    assert_eq!(call(&app, "GET", "/api/feedback", &alice, Value::Null).await.0, StatusCode::FORBIDDEN);
+    let (status, list) = call(&app, "GET", "/api/feedback", &owner, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list[0]["body"], "Ça plante");
+    assert_eq!(list[0]["kind"], "bug");
+    assert_eq!(list[0]["status"], "open");
+    assert_eq!(list[0]["author"]["id"], alice_id);
+    assert_eq!(list[0]["author_username"], "alice");
+    assert_eq!(list[0]["platform"], "android");
+    let url = format!("/api/feedback/{}", list[0]["id"]);
+
+    let done = json!({"status": "done", "note": "corrigé"});
+    assert_eq!(call(&app, "PUT", &url, &alice, done.clone()).await.0, StatusCode::FORBIDDEN);
+    let (status, entry) = call(&app, "PUT", &url, &owner, done).await;
+    assert_eq!(status, StatusCode::OK, "{entry}");
+    assert_eq!(entry["status"], "done");
+    assert_eq!(entry["note"], "corrigé");
+    assert_eq!(entry["handled_by"]["id"], owner_id);
+
+    // Promotion: friends only, never oneself, and the owner keeps the role.
+    let grant = json!({"admin": true});
+    let promote = format!("/api/admins/{bob_id}");
+    assert_eq!(call(&app, "PUT", &promote, &alice, grant.clone()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(&app, "PUT", &promote, &owner, grant.clone()).await.0, StatusCode::FORBIDDEN, "not friends");
+    befriend(&app, &owner, owner_id, &bob, "bob").await;
+    let (status, user) = call(&app, "PUT", &promote, &owner, grant).await;
+    assert_eq!(status, StatusCode::OK, "{user}");
+    assert_eq!(user["is_admin"], true);
+    let (_, friends) = call(&app, "GET", "/api/friends", &owner, Value::Null).await;
+    assert_eq!(friends[0]["user"]["is_admin"], true);
+    assert_eq!(call(&app, "GET", "/api/feedback", &bob, Value::Null).await.0, StatusCode::OK);
+    let revoke = json!({"admin": false});
+    let demote_owner = format!("/api/admins/{owner_id}");
+    assert_eq!(call(&app, "PUT", &demote_owner, &bob, revoke.clone()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(&app, "PUT", &promote, &bob, revoke.clone()).await.0, StatusCode::BAD_REQUEST, "own role");
+    let (status, user) = call(&app, "PUT", &promote, &owner, revoke).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(user.get("is_admin").is_none());
+    assert_eq!(call(&app, "GET", "/api/feedback", &bob, Value::Null).await.0, StatusCode::FORBIDDEN);
+
+    // The feedback outlives its author's account.
+    let delete = json!({"password": "motdepasse"});
+    assert_eq!(call(&app, "POST", "/api/account/delete", &alice, delete).await.0, StatusCode::NO_CONTENT);
+    let (_, list) = call(&app, "GET", "/api/feedback", &owner, Value::Null).await;
+    assert_eq!(list[0]["author"], Value::Null);
+    assert_eq!(list[0]["author_username"], "alice");
+    assert_eq!(call(&app, "DELETE", &url, &owner, Value::Null).await.0, StatusCode::NO_CONTENT);
+    let (_, list) = call(&app, "GET", "/api/feedback", &owner, Value::Null).await;
+    assert_eq!(list, json!([]));
+}
+
+#[tokio::test]
+async fn ui_bundle_is_served() {
+    let state = app_state("", "").await;
+    let root = state.config.ui_dir.clone();
+    let app = api::router(state);
+    let get = |uri: &str| Request::builder().uri(uri).body(Body::empty()).unwrap();
+    assert_eq!(send(&app, get("/api/ui/latest")).await.0, StatusCode::NOT_FOUND, "nothing published yet");
+
+    std::fs::create_dir_all(root.join("builds/42/snippets")).unwrap();
+    std::fs::write(root.join("builds/42/index.html"), "<p>ui</p>").unwrap();
+    std::fs::write(root.join("builds/42/snippets/a.js"), "x").unwrap();
+    std::fs::write(root.join("latest.json"), r#"{"manifest":"{}","signature":"00"}"#).unwrap();
+    std::fs::write(root.join("secret.txt"), "no").unwrap();
+
+    let (status, body) = send(&app, get("/api/ui/latest")).await;
+    assert_eq!(status, StatusCode::OK);
+    let published: proto::ui::Published = serde_json::from_slice(&body).unwrap();
+    assert_eq!(published.signature, "00");
+    let (status, body) = send(&app, get("/api/ui/files/42/index.html")).await;
+    assert_eq!((status, body.as_slice()), (StatusCode::OK, b"<p>ui</p>".as_slice()));
+    assert_eq!(send(&app, get("/api/ui/files/42/snippets/a.js")).await.0, StatusCode::OK);
+    assert_ne!(send(&app, get("/api/ui/files/42/../../secret.txt")).await.0, StatusCode::OK);
+    assert_ne!(send(&app, get("/api/ui/files/42/%2e%2e/%2e%2e/secret.txt")).await.0, StatusCode::OK);
 }

@@ -6,6 +6,7 @@ mod blobs;
 mod downtify;
 mod error;
 mod events;
+mod feedback;
 mod friends;
 mod imaging;
 mod internal;
@@ -25,6 +26,7 @@ mod state;
 mod stickers;
 mod stories;
 mod temp_files;
+mod ui;
 mod version;
 mod ws;
 

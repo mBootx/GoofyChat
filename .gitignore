@@ -7,4 +7,7 @@ app/src-tauri/icons/
 *.log
 dist/
 dist-desktop/
-dist-desktop/
+# Signing tool binary, cross-built by build/release-ui.ps1.
+build/bin/
+# Never commit a signing key.
+*.key

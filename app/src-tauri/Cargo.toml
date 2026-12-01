@@ -12,6 +12,15 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
+# Live UI updates (src/live.rs): signed interface bundles, on every platform.
+proto = { path = "../../proto", features = ["ui-verify"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", default-features = false }
+
+# Android: HTTPS for live updates through rustls (no system OpenSSL to link).
+[target.'cfg(target_os = "android")'.dependencies]
+ureq = { version = "2", default-features = false, features = ["tls"] }
 
 # Desktop only (Windows and Linux): tray, single window, start with the system, self-update. Nothing
 # here is built for Android.
@@ -19,8 +28,6 @@ tauri = { version = "2", features = [] }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-autostart = "2"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 ureq = { version = "2", default-features = false, features = ["native-tls"] }
 native-tls = "0.2"
 

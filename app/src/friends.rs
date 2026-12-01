@@ -207,6 +207,7 @@ pub fn FriendsScreen() -> Element {
     };
 
     let count_online = online.len();
+    let admin = crate::feedback::is_admin(&ctx);
     rsx! {
         div { class: "screen friends",
             header {
@@ -260,6 +261,12 @@ pub fn FriendsScreen() -> Element {
                 for f in friends {
                     PersonRow { key: "f-{f.user.id}", user: f.user.clone(), online: online.contains(&f.user.id),
                         div { class: "row-actions",
+                            if f.user.is_admin {
+                                span { class: "admin-badge", title: "Administrateur", "Admin" }
+                            }
+                            if admin {
+                                AdminButton { user: f.user.clone() }
+                            }
                             button { class: "icon", title: "Écrire à {f.user.display_name}",
                                 onclick: { let id = f.user.id; move |e: MouseEvent| { e.stop_propagation(); open_direct(ctx, id); } },
                                 Icon { name: "chat" } }
@@ -267,6 +274,46 @@ pub fn FriendsScreen() -> Element {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Admins only: grants or revokes the admin role of a friend (asks once to confirm).
+/// The owner account keeps the role, so it gets no button.
+#[component]
+fn AdminButton(user: User) -> Element {
+    let ctx = use_context::<Ctx>();
+    let mut confirm = use_signal(|| false);
+    let mut busy = use_signal(|| false);
+    if user.username == proto::OWNER_USERNAME {
+        return rsx! {};
+    }
+    let id = user.id;
+    let grant = !user.is_admin;
+    let label = match (grant, confirm()) {
+        (true, false) => "Rendre admin",
+        (true, true) => "Confirmer : admin",
+        (false, false) => "Retirer admin",
+        (false, true) => "Confirmer le retrait",
+    };
+    rsx! {
+        button { class: if confirm() { "small-btn accent" } else { "small-btn" }, disabled: busy(),
+            title: if grant { "Donner à {user.display_name} l'accès aux avis et à la gestion des admins" } else { "Retirer le rôle d'administrateur" },
+            onblur: move |_| confirm.set(false),
+            onclick: move |e: MouseEvent| {
+                e.stop_propagation();
+                if !confirm() {
+                    confirm.set(true);
+                    return;
+                }
+                confirm.set(false);
+                busy.set(true);
+                spawn(async move {
+                    crate::feedback::set_admin(ctx, id, grant).await;
+                    busy.set(false);
+                });
+            },
+            "{label}"
         }
     }
 }

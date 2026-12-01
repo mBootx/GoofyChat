@@ -188,6 +188,37 @@ The old AppImage (`sh build/build-linux.sh`, last released in 0.6.2) is no
 longer published. AppImage users install the Flatpak once; it keeps its own
 data, so they sign in again and link the device (QR code or recovery phrase).
 
+## Live interface updates (most releases)
+
+The apps (Android, Windows, Flatpak) serve their interface from the newest **signed
+bundle** published on the server, falling back to the copy built into them
+(`app/src-tauri/src/live.rs`, `proto/src/ui.rs`). A change to the interface (anything
+in `app/src`, `app/js`, the CSS, fonts) therefore needs no new APK, installer or
+Flatpak:
+
+1. Raise `APP_VERSION` in `app/src/changelog.rs` and add its changelog entry.
+2. If the server changed too, deploy it first.
+3. On the PC: `powershell -ExecutionPolicy Bypass -File build\release-ui.ps1`.
+   The interface is built once on the build machine, its manifest is signed on the
+   PC with `%USERPROFILE%\.goofychat\ui-signing.key`, then published to
+   `~/goofychat-ui` (mounted read-only into the server at `/ui`).
+
+Apps check every 3 hours and at start, download only the changed files, check the
+Ed25519 signature and every SHA-256, then offer "Recharger" (or switch at the next
+start). The server cannot push code: only the PC's key can sign. **Back up
+`ui-signing.key`**; losing it means a full app release with a new key
+(`release-ui.ps1 -Keygen`, which rewrites `proto/ui-signing.pub`).
+
+Safety nets: an interface that needs a newer shell (`proto::ui::SHELL_API`, bump it
+when the interface starts to rely on new shell commands or Kotlin bridge methods) is
+ignored by older apps; one that fails to start twice in a row is set aside and the
+built-in interface comes back.
+
+A full release (below) is only needed when the shell changes: `app/src-tauri`,
+`app/android`, `tauri.conf.json`, permissions, or `SHELL_API`. Build the three
+packages from the same interface with `release-ui.ps1 -Apps` (the UI is built once
+and reused, `PREBUILT_UI=1`).
+
 ## Releasing an update
 
 The app looks at the latest release of `mBootx/GoofyChat` when opened (at most

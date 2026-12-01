@@ -119,6 +119,24 @@ extern "C" {
     #[wasm_bindgen(js_name = checkUpdateNow)]
     pub async fn check_update_now() -> JsValue;
 
+    // ---- live interface updates (desktop and Android shells) ----
+
+    /// JSON `{version, build, builtin_version, ready, shell_api}`, or an empty string.
+    #[wasm_bindgen(js_name = uiStatus)]
+    pub async fn ui_status() -> JsValue;
+    /// "update:<version>", "latest", "error", or "none" (no live updates here).
+    #[wasm_bindgen(js_name = uiCheckNow)]
+    pub async fn ui_check_now() -> JsValue;
+    /// Switches to the ready interface (the page reloads).
+    #[wasm_bindgen(catch, js_name = uiApply)]
+    pub async fn ui_apply() -> Result<JsValue, JsValue>;
+    /// Tells the shell this interface started fine.
+    #[wasm_bindgen(js_name = uiBooted)]
+    pub fn ui_booted();
+    /// Called with the version when a new interface finished downloading.
+    #[wasm_bindgen(js_name = onUiUpdate)]
+    pub fn on_ui_update(callback: &JsValue);
+
     // ---- calls and recording, extras ----
 
     /// `start_call` with the callee's photo (media id, may be empty) and user id.

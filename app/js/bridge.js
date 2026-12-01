@@ -239,6 +239,38 @@ export async function appVersion() {
   try { return String(await invoke("app_version")); } catch { return ""; }
 }
 
+// ---- live interface updates ----
+// The shell (desktop and Android, both Tauri) serves the interface from signed bundles.
+// Android has no `tauri` above, so these use the Tauri bridge directly. Old shells lack
+// the commands and a plain browser lacks the bridge: every call then fails gracefully.
+
+function invokeShell(command, args = {}) {
+  const internals = window.__TAURI_INTERNALS__;
+  return internals ? internals.invoke(command, args) : Promise.reject("Indisponible.");
+}
+
+// JSON {version, build, builtin_version, ready, shell_api}, or "" when unavailable.
+export async function uiStatus() {
+  try { return JSON.stringify(await invokeShell("ui_status")); } catch { return ""; }
+}
+// "update:<version>" (downloaded, ready to apply), "latest", "error", or "none" when
+// the shell cannot do live updates (plain browser, old shell).
+export async function uiCheckNow() {
+  try { return String(await invokeShell("ui_check_now")); } catch { return "none"; }
+}
+// Switches to the ready interface; the shell reloads the page.
+export async function uiApply() {
+  try { await invokeShell("ui_apply"); } catch (e) { throw String(e); }
+}
+// Tells the shell this interface started fine (otherwise it falls back to the built-in one).
+export function uiBooted() {
+  try { invokeShell("ui_booted").catch(() => {}); } catch { /* old shell */ }
+}
+// The shell finished downloading a new interface in the background.
+export function onUiUpdate(callback) {
+  window.__goofyUiUpdate = (version) => callback(String(version ?? ""));
+}
+
 // Manual check from the settings, as JSON {status, version, url}: status "update",
 // "latest", "downloading" (Android, already installing), "error" (offline, rate
 // limited) or "none" (no updater: plain browser). On Android the native dialog

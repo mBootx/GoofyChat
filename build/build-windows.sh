@@ -17,5 +17,6 @@ docker run --rm --network host --memory 4g --cpu-shares 256 \
     -v goofychat-target-windows:/work/target \
     -v goofychat-xwin:/root/.cache/cargo-xwin \
     -e CARGO_TARGET_DIR=/work/target \
+    -e PREBUILT_UI="${PREBUILT_UI:-}" \
     -e XWIN_ACCEPT_LICENSE=1 \
     goofychat-builder-windows sh /src/build/inside-windows.sh

@@ -7,7 +7,13 @@ mkdir -p /work/project-windows
 cp -r /src/app /src/proto /src/crypto /work/project-windows/
 cd /work/project-windows/app
 
-trunk build --release
+# PREBUILT_UI=1: reuse the interface built once by build-ui.sh (same bytes as the
+# published live update) instead of running trunk again.
+if [ -n "${PREBUILT_UI:-}" ] && [ -f /src/dist/ui/ui-manifest.json ]; then
+    rm -rf dist && cp -r /src/dist/ui dist
+else
+    trunk build --release
+fi
 cargo tauri icon icon.svg
 # The target volume is kept between builds: drop older installers so the one copied
 # below is the one built now.

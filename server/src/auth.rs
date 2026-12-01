@@ -58,7 +58,7 @@ fn too_many() -> Error {
 
 /// The columns of a [`UserRow`], for a query where `users` is aliased `u`.
 pub const USER_COLS: &str =
-    "u.id, u.username, u.display_name, u.avatar, u.avatar_still, u.name_font, u.name_color, u.name_font_media, u.profile_custom, u.profile_font, u.profile_font_media";
+    "u.id, u.username, u.display_name, u.avatar, u.avatar_still, u.name_font, u.name_color, u.name_font_media, u.profile_custom, u.profile_font, u.profile_font_media, u.is_admin";
 
 #[derive(sqlx::FromRow)]
 pub struct UserRow {
@@ -73,6 +73,7 @@ pub struct UserRow {
     profile_custom: String,
     profile_font: String,
     profile_font_media: Option<String>,
+    is_admin: bool,
 }
 
 impl From<UserRow> for User {
@@ -88,6 +89,7 @@ impl From<UserRow> for User {
             name_font_media: r.name_font_media,
             profile_font: r.profile_font,
             profile_font_media: r.profile_font_media,
+            is_admin: r.is_admin,
             ..Default::default()
         };
         crate::profiles::hydrate_user_cosmetics(&mut user, &r.profile_custom);
@@ -225,13 +227,15 @@ pub async fn register(
     .await
     .map_err(internal)?
     .map_err(internal)?;
+    let is_admin = username == proto::OWNER_USERNAME;
     let inserted = sqlx::query(
-        "INSERT INTO users (username, display_name, password_hash, created_at) VALUES (?, ?, ?, ?)",
+        "INSERT INTO users (username, display_name, password_hash, created_at, is_admin) VALUES (?, ?, ?, ?, ?)",
     )
     .bind(&username)
     .bind(&display_name)
     .bind(hash)
     .bind(now_ms())
+    .bind(is_admin)
     .execute(&state.db)
     .await;
     let id = match inserted {
@@ -241,7 +245,7 @@ pub async fn register(
         }
         Err(e) => return Err(e.into()),
     };
-    new_session(&state, User { id, username, display_name, avatar: None, ..Default::default() }).await
+    new_session(&state, User { id, username, display_name, avatar: None, is_admin, ..Default::default() }).await
 }
 
 pub async fn login(

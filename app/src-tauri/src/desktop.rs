@@ -23,7 +23,7 @@ const AUTOSTART: &str = "--autostart";
 const TRAY: &str = "main";
 
 #[derive(Default)]
-struct Shell {
+pub(crate) struct Shell {
     /// The installer found by the last update check; the only one we will run.
     update: Mutex<Option<Release>>,
     /// The "still running in the tray" hint is shown once per run.
@@ -32,7 +32,7 @@ struct Shell {
 }
 
 #[derive(Clone, Serialize)]
-struct Release {
+pub(crate) struct Release {
     version: String,
     url: String,
 }
@@ -43,15 +43,7 @@ pub fn setup(builder: Builder<Wry>) -> Builder<Wry> {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show(app)))
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec![AUTOSTART])))
         .manage(Shell::default())
-        .invoke_handler(tauri::generate_handler![
-            notify,
-            set_unread,
-            check_update,
-            install_update,
-            autostart_enabled,
-            set_autostart,
-            app_version
-        ])
+        // Commands are registered in lib.rs, together with the live-update ones.
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
@@ -117,7 +109,7 @@ fn show<R: Runtime>(app: &AppHandle<R>) {
 
 /// Announces a message or a call, unless the user is looking at the window.
 #[tauri::command]
-fn notify(app: AppHandle, title: String, body: String, call: bool) {
+pub(crate) fn notify(app: AppHandle, title: String, body: String, call: bool) {
     let Some(window) = main_window(&app) else { return };
     let visible = window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false);
     if visible && window.is_focused().unwrap_or(false) {
@@ -191,7 +183,7 @@ fn toast<R: Runtime>(app: &AppHandle<R>, _title: &str, _body: &str, _call: bool)
 
 /// Unread count in the window title, the tray tooltip and a taskbar badge.
 #[tauri::command]
-fn set_unread(app: AppHandle, count: i64) {
+pub(crate) fn set_unread(app: AppHandle, count: i64) {
     let label = match count {
         0 => "Goofy Chat".to_string(),
         1 => "Goofy Chat (1 message non lu)".to_string(),
@@ -226,12 +218,12 @@ fn badge() -> tauri::image::Image<'static> {
 }
 
 #[tauri::command]
-fn app_version(app: AppHandle) -> String {
+pub(crate) fn app_version(app: AppHandle) -> String {
     app.package_info().version.to_string()
 }
 
 #[tauri::command]
-fn autostart_enabled(app: AppHandle) -> bool {
+pub(crate) fn autostart_enabled(app: AppHandle) -> bool {
     #[cfg(target_os = "linux")]
     if let Some(id) = flatpak::app_id() {
         return flatpak::autostart_enabled(&id);
@@ -241,7 +233,7 @@ fn autostart_enabled(app: AppHandle) -> bool {
 
 /// Async so that waiting for the Flatpak portal (it may ask the user) never blocks the window.
 #[tauri::command]
-async fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
+pub(crate) async fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     if flatpak::app_id().is_some() {
         return tauri::async_runtime::spawn_blocking(move || flatpak::request_autostart(enabled))
@@ -382,7 +374,7 @@ fn latest(current: &str) -> Result<Option<Release>, String> {
 
 /// The newer release with this platform's asset, if any.
 #[tauri::command]
-async fn check_update(app: AppHandle, shell: State<'_, Shell>) -> Result<Option<Release>, String> {
+pub(crate) async fn check_update(app: AppHandle, shell: State<'_, Shell>) -> Result<Option<Release>, String> {
     let current = app.package_info().version.to_string();
     let found = tauri::async_runtime::spawn_blocking(move || latest(&current))
         .await
@@ -452,7 +444,7 @@ fn apply(release: &Release) -> Result<(), String> {
 /// Downloads the update found by `check_update`, installs it and quits; the
 /// new version starts by itself.
 #[tauri::command]
-async fn install_update(app: AppHandle, shell: State<'_, Shell>, url: String) -> Result<(), String> {
+pub(crate) async fn install_update(app: AppHandle, shell: State<'_, Shell>, url: String) -> Result<(), String> {
     let release = shell.update.lock().unwrap().clone();
     let Some(release) = release.filter(|r| r.url == url) else {
         return Err("Mise à jour inconnue, relancez la recherche.".into());

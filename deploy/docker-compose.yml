@@ -46,6 +46,9 @@ services:
       - ${BACKUP_HOST_DIR:-${HOME}/goofychat-backups/auto}:/backups
       # Local time for BACKUP_HOUR.
       - /etc/localtime:/etc/localtime:ro
+      # Live UI updates: signed interface bundles written by build/publish-ui.sh. Create
+      # the folder as your user before the first `up` (Docker would make it root's).
+      - ${UI_HOST_DIR:-${HOME}/goofychat-ui}:/ui:ro
     ports:
       # LAN address used by Nginx Proxy Manager. Do not forward this port on the router.
       - "${LAN_IP}:8880:8080"

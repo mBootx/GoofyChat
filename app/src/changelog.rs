@@ -1,9 +1,9 @@
 //! In-app changelog modal shown once per version update and accessible from Settings.
 
-use crate::{js, local_store, ui::Icon};
+use crate::{local_store, ui::Icon};
 use dioxus::prelude::*;
 
-pub const APP_VERSION: &str = "0.7.0";
+pub const APP_VERSION: &str = "0.8.0";
 const SEEN_KEY: &str = "goofychat.changelog_seen";
 
 pub struct Release {
@@ -14,6 +14,16 @@ pub struct Release {
 }
 
 pub const CHANGELOG: &[Release] = &[
+    Release {
+        version: "0.8.0",
+        date: "2026-12-01",
+        title: "Vos avis & mises à jour instantanées",
+        items: &[
+            ("Envoyer un avis", "Signalez un bug ou proposez une idée depuis les Réglages. La version de l'application est jointe automatiquement. Les avis ne sont pas chiffrés de bout en bout."),
+            ("Interface mise à jour en direct", "Les nouveautés de l'interface arrivent désormais sans réinstaller l'application : un bandeau « Recharger » apparaît quand une version est prête. Chaque mise à jour est signée et vérifiée."),
+            ("Version de l'interface", "Les Réglages indiquent la version de l'interface et celle de l'application installée."),
+        ],
+    },
     Release {
         version: "0.7.0",
         date: "2026-11-30",
@@ -86,14 +96,9 @@ pub const CHANGELOG: &[Release] = &[
     },
 ];
 
+/// The interface's own version: the UI is updated live, independent of the installed shell.
 pub async fn current_version() -> String {
-    let v = js::app_version().await.as_string().unwrap_or_default();
-    let trimmed = v.trim().to_string();
-    if trimmed.is_empty() {
-        APP_VERSION.to_string()
-    } else {
-        trimmed
-    }
+    APP_VERSION.to_string()
 }
 
 pub fn should_show(version: &str) -> bool {

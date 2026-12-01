@@ -7,7 +7,13 @@ mkdir -p /work/project
 cp -r /src/app /src/proto /src/crypto /work/project/
 cd /work/project/app
 
-trunk build --release
+# PREBUILT_UI=1: reuse the interface built once by build-ui.sh (same bytes as the
+# published live update) instead of running trunk again.
+if [ -n "${PREBUILT_UI:-}" ] && [ -f /src/dist/ui/ui-manifest.json ]; then
+    rm -rf dist && cp -r /src/dist/ui dist
+else
+    trunk build --release
+fi
 cargo tauri icon icon.svg
 cargo tauri android init --ci
 python3 android/patch.py "$PWD"

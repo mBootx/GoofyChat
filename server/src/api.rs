@@ -5,10 +5,11 @@ use crate::{
     auth::{self, now_ms, Auth, UserRow, USER_COLS},
     blobs, downtify,
     error::{bad, not_found, Error, Result},
-    events, friends, internal, keys, legacy, links, media, messages, music, notes, photos, profiles,
+    events, feedback, friends, internal, keys, legacy, links, media, messages, music, notes, photos, profiles,
     state::AppState,
-    sealed, stickers, stories, temp_files, version, ws,
+    sealed, stickers, stories, temp_files, ui, version, ws,
 };
+use tower_http::services::ServeDir;
 use proto::e2ee::limits as e2ee_limits;
 use axum::{
     extract::{DefaultBodyLimit, Path, State},
@@ -25,8 +26,12 @@ use tower_http::cors::{Any, CorsLayer};
 
 pub fn router(state: AppState) -> Router {
     let upload_limit = state.config.max_upload as usize + 1024 * 1024;
+    // Live UI updates: /api/ui/files/<build>/<path> (ServeDir refuses `..`).
+    let ui_files = ServeDir::new(state.config.ui_dir.join("builds"));
     Router::new()
         .route("/health", get(|| async { "ok" }))
+        .route("/api/ui/latest", get(ui::latest))
+        .nest_service("/api/ui/files", ui_files)
         .route("/api/register", post(auth::register))
         .route("/api/login", post(auth::login))
         .route("/api/logout", post(auth::logout))
@@ -66,6 +71,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/me/sealed", put(sealed::put_profile))
         .route("/api/users/{id}/guestbook/sealed", post(sealed::post_guestbook))
         .route("/api/keys/audience", get(sealed::get_audience).put(sealed::put_audience))
+        .route("/api/feedback", get(feedback::list).post(feedback::submit))
+        .route("/api/feedback/{id}", put(feedback::update).delete(feedback::delete))
+        .route("/api/admins/{id}", put(feedback::set_admin))
         .route("/api/blocks", get(account::blocked))
         .route("/api/blocks/{id}", put(account::block).delete(account::unblock))
         .route("/api/conversations", get(list_conversations).post(create_conversation))

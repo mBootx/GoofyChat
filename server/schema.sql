@@ -24,7 +24,9 @@ CREATE TABLE IF NOT EXISTS users (
     -- Font of the whole profile card: "" or a proto::FONTS id, and an uploaded font
     -- media id that wins over it.
     profile_font       TEXT NOT NULL DEFAULT '',
-    profile_font_media TEXT
+    profile_font_media TEXT,
+    -- Reads and manages feedback, promotes admins (proto::OWNER_USERNAME always is).
+    is_admin           INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -304,6 +306,24 @@ CREATE TABLE IF NOT EXISTS temp_files (
     expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_temp_files_expires ON temp_files(expires_at);
+
+-- Feedback sent from the app's settings, read by admins. Kept when the author deletes
+-- their account (user_id becomes NULL, author_username stays).
+CREATE TABLE IF NOT EXISTS feedback (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id         INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    author_username TEXT NOT NULL,
+    kind            TEXT NOT NULL,                -- 'bug' | 'idea' | 'other'
+    body            TEXT NOT NULL,
+    app_version     TEXT NOT NULL DEFAULT '',
+    platform        TEXT NOT NULL DEFAULT '',
+    status          TEXT NOT NULL DEFAULT 'open', -- 'open' | 'in_progress' | 'done'
+    note            TEXT NOT NULL DEFAULT '',
+    handled_by      INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    handled_at      INTEGER,
+    created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_user ON feedback(user_id);
 
 -- ---- E2EE (docs/plan-e2ee.md): the server stores and routes, never reads. ----
 

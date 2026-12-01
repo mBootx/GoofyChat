@@ -37,6 +37,8 @@ pub struct Config {
     /// Downtify base URL (song downloader writing into the goofysound library), empty
     /// to disable downloads.
     pub downtify_url: String,
+    /// Published interface bundles (live UI updates, see ui.rs).
+    pub ui_dir: PathBuf,
 }
 
 pub const DEFAULT_PHOTOS_FOLDER: &str = "/backups/photos/{user}";
@@ -68,6 +70,7 @@ impl Config {
                 .unwrap_or_else(|| "0.0.0.0:8081".into()),
             min_app_version: var("MIN_APP_VERSION", "").trim().to_string(),
             downtify_url: base("DOWNTIFY_URL"),
+            ui_dir: var("UI_DIR", "/ui").into(),
         }
     }
 }
@@ -165,6 +168,8 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         ("conversations", "legacy_migrated", "INTEGER NOT NULL DEFAULT 0"),
         ("conversations", "legacy_claimer", "TEXT"),
         ("conversations", "legacy_claimed_at", "INTEGER"),
+        // Feedback admins
+        ("users", "is_admin", "INTEGER NOT NULL DEFAULT 0"),
     ];
     for (table, column, kind) in COLUMNS {
         let found = sqlx::query("SELECT 1 FROM pragma_table_info(?) WHERE name = ?")
@@ -178,6 +183,11 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     }
     // Indexes on added columns can only exist once the columns do.
     sqlx::raw_sql("CREATE INDEX IF NOT EXISTS idx_messages_track ON messages(track_id)")
+        .execute(db)
+        .await?;
+    // The owner is always an admin (also set at sign-up, see auth::register).
+    sqlx::query("UPDATE users SET is_admin = 1 WHERE username = ? AND is_admin = 0")
+        .bind(proto::OWNER_USERNAME)
         .execute(db)
         .await?;
 

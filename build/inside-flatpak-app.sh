@@ -8,7 +8,13 @@ mkdir -p /work/project-flatpak
 cp -r /src/app /src/proto /src/crypto /work/project-flatpak/
 cd /work/project-flatpak/app
 
-trunk build --release
+# PREBUILT_UI=1: reuse the interface built once by build-ui.sh (same bytes as the
+# published live update) instead of running trunk again.
+if [ -n "${PREBUILT_UI:-}" ] && [ -f /src/dist/ui/ui-manifest.json ]; then
+    rm -rf dist && cp -r /src/dist/ui dist
+else
+    trunk build --release
+fi
 cargo tauri icon icon.svg
 # The Flatpak brings its own desktop file and icons: only the binary is needed.
 cargo tauri build --no-bundle

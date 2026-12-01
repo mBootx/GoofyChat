@@ -149,6 +149,9 @@ pub mod limits {
     pub const MENTIONS: usize = 20;
     /// Outgoing friend requests waiting at once.
     pub const PENDING_REQUESTS: usize = 50;
+    /// Characters of a feedback message, and of an admin's note on it.
+    pub const FEEDBACK_CHARS: usize = 2000;
+    pub const FEEDBACK_NOTE_CHARS: usize = 500;
 
     // ---- 0.5.0 (docs/contract-0.5.0.md) ----
     /// Width and height of a sticker image (PNG or WebP with transparency).
@@ -389,6 +392,81 @@ pub struct User {
     /// Uploaded `.ttf`/`.otf`/`.woff2` media id for the profile card; wins over `profile_font`.
     #[serde(default)]
     pub profile_font_media: Option<String>,
+    /// Can read and manage feedback, and promote other admins ([`OWNER_USERNAME`] always is).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_admin: bool,
+}
+
+pub mod ui;
+
+// ---- Feedback and admins ----
+
+/// This account is always an admin and cannot lose the role.
+pub const OWNER_USERNAME: &str = "mbootx";
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedbackKind {
+    Bug,
+    Idea,
+    #[default]
+    Other,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedbackStatus {
+    #[default]
+    Open,
+    InProgress,
+    Done,
+}
+
+/// `POST /api/feedback`, by any signed-in user.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct NewFeedback {
+    pub kind: FeedbackKind,
+    pub body: String,
+    /// App version and platform, filled in by the app.
+    #[serde(default)]
+    pub app_version: String,
+    #[serde(default)]
+    pub platform: String,
+}
+
+/// An entry of `GET /api/feedback` (admins only), newest first.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct FeedbackEntry {
+    pub id: i64,
+    pub kind: FeedbackKind,
+    pub body: String,
+    pub app_version: String,
+    pub platform: String,
+    pub created_at: i64,
+    pub status: FeedbackStatus,
+    /// Note for the other admins.
+    pub note: String,
+    /// None once the author deleted their account; `author_username` stays.
+    pub author: Option<User>,
+    pub author_username: String,
+    /// The admin who last changed the status, and when.
+    pub handled_by: Option<User>,
+    pub handled_at: Option<i64>,
+}
+
+/// `PUT /api/feedback/{id}`: fields left out stay as they are.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct FeedbackUpdate {
+    #[serde(default)]
+    pub status: Option<FeedbackStatus>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// `PUT /api/admins/{user_id}`: grant (to a friend) or revoke the admin role.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct AdminChange {
+    pub admin: bool,
 }
 
 // ---- 0.6.0: profile customization & guestbook ----
@@ -1645,6 +1723,11 @@ pub enum ServerEvent {
     DeviceLink,
     /// E2EE: this app version is too old for the server; the socket closes after this.
     Outdated,
+    /// Admins only: the feedback list changed. `from` is set when someone sent a new one.
+    Feedback {
+        #[serde(default)]
+        from: Option<User>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

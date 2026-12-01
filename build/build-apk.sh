@@ -17,5 +17,6 @@ docker run --rm --network host --memory 4g --cpu-shares 256 \
     -v goofychat-gradle:/root/.gradle \
     -v goofychat-target:/work/target \
     -e CARGO_TARGET_DIR=/work/target \
+    -e PREBUILT_UI="${PREBUILT_UI:-}" \
     -e GRADLE_OPTS='-Dorg.gradle.daemon=false -Dorg.gradle.jvmargs=-Xmx1536m' \
     goofychat-builder sh /src/build/inside.sh

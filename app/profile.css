@@ -641,3 +641,58 @@
 :root[data-motion="reduced"] .frame-sparkle::before,
 :root[data-motion="reduced"] .profile-anthem.playing .anthem-disc,
 :root[data-motion="reduced"] .anthem-eq span { animation: none !important; }
+
+/* ---------- Feedback (Réglages > Avis) and the admins' inbox ---------- */
+
+.menu-row { display: flex; align-items: center; gap: 12px; width: 100%; padding: 12px 14px; text-align: left;
+  border-radius: 14px; background: var(--surface); border: 1px solid var(--line); color: var(--text); }
+.menu-row > svg { width: 20px; height: 20px; flex: none; color: var(--muted); }
+.menu-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.count-badge { min-width: 22px; height: 22px; padding: 0 7px; border-radius: 11px; display: inline-flex;
+  align-items: center; justify-content: center; font-size: 12.5px; font-weight: 700;
+  background: var(--badge-bg, var(--accent)); color: var(--badge-text, #fff); flex: none; }
+.admin-badge { padding: 3px 8px; border-radius: 8px; font-size: 11.5px; font-weight: 700; letter-spacing: .02em;
+  background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent); flex: none; }
+
+.feedback-body { padding: 14px 16px 32px; display: flex; flex-direction: column; gap: 12px; }
+.main-pane .feedback-body { padding-left: max(20px, calc((100% - 640px) / 2)); padding-right: max(20px, calc((100% - 640px) / 2)); }
+.feedback-form { display: flex; flex-direction: column; gap: 10px; }
+.feedback-kinds, .feedback-filters { display: flex; flex-wrap: wrap; gap: 8px; }
+.kind-chip { padding: 8px 14px; border-radius: 20px; font-size: 14px; font-weight: 600;
+  background: var(--surface); border: 1px solid var(--line); color: var(--text); }
+.kind-chip.on { background: var(--accent); border-color: var(--accent); color: var(--on-accent, #fff); }
+.feedback-label { font-size: 15px; font-weight: 700; margin-top: 4px; }
+.feedback-text { resize: vertical; min-height: 140px; font: inherit; line-height: 1.45; }
+.feedback-count { align-self: flex-end; font-size: 12.5px; color: var(--muted); }
+.feedback-count.bad { color: var(--danger); }
+.feedback-sent { display: flex; align-items: center; gap: 14px; padding: 18px; border-radius: 16px;
+  background: color-mix(in srgb, var(--ok, #2fb36b) 14%, transparent); }
+.feedback-sent > svg { width: 28px; height: 28px; color: var(--ok, #2fb36b); flex: none; }
+.feedback-sent-title { font-weight: 700; font-size: 16px; }
+.feedback-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+.feedback-actions > * { flex: 1; }
+
+.feedback-card { display: flex; flex-direction: column; gap: 10px; padding: 14px; border-radius: 16px;
+  background: var(--surface); border: 1px solid var(--line); border-left: 4px solid var(--accent); }
+.feedback-card.progress { border-left-color: #e0a526; }
+.feedback-card.done { border-left-color: var(--ok, #2fb36b); }
+.feedback-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.feedback-author { display: flex; align-items: center; gap: 10px; min-width: 0; cursor: pointer; }
+.feedback-author .title { font-weight: 600; }
+.feedback-author .sub { font-size: 13px; color: var(--muted); }
+.feedback-kind { padding: 4px 10px; border-radius: 10px; font-size: 12.5px; font-weight: 700; flex: none;
+  background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
+.feedback-text-view { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45; user-select: text; -webkit-user-select: text; }
+.feedback-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12.5px; color: var(--muted); }
+.feedback-status { display: flex; flex-wrap: wrap; gap: 6px; }
+.feedback-note { display: flex; gap: 8px; align-items: center; }
+.feedback-note .field { flex: 1; min-width: 0; padding: 9px 12px; font-size: 14px; }
+.feedback-foot { display: flex; justify-content: flex-end; }
+.feedback-foot .small-btn { display: inline-flex; align-items: center; gap: 6px; }
+.feedback-foot .small-btn svg { width: 15px; height: 15px; }
+.small-btn.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+
+@media (hover: hover) and (pointer: fine) {
+  .menu-row:hover { background: color-mix(in srgb, var(--line) 55%, var(--surface)); }
+  .kind-chip:not(.on):hover { background: var(--line); }
+}

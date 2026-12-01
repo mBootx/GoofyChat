@@ -6,3 +6,10 @@ edition = "2021"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Live UI updates: checking a signed bundle (the app shell and tools/ui-bundle only).
+ed25519-dalek = { version = "2", optional = true }
+sha2 = { version = "0.10", optional = true }
+hex = { version = "0.4", optional = true }
+
+[features]
+ui-verify = ["dep:ed25519-dalek", "dep:sha2", "dep:hex"]
