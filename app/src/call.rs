@@ -41,6 +41,47 @@ pub struct CallView {
     /// Group calls: everyone else in the call.
     #[serde(default)]
     pub participants: Vec<Participant>,
+    /// 0.8.2: one-to-one: the other person's microphone is off.
+    #[serde(default)]
+    pub remote_muted: bool,
+    /// 0.8.2: a one-to-one call this device started just ended: its line to write.
+    #[serde(default)]
+    pub log: Option<EndedCall>,
+}
+
+/// 0.8.2: what `bridge.js` reports when a call it started ends.
+#[derive(Clone, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct EndedCall {
+    pub conversation: i64,
+    pub video: bool,
+    /// 0: nobody answered.
+    pub duration_ms: i64,
+}
+
+thread_local! {
+    /// The group conversation whose call this device was last in (0: none), so only that
+    /// device writes the call's line (`take_group_call`).
+    static GROUP_CALL: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// Remembers the group call this device is in, from each call state.
+pub fn note_group_call(view: &CallView) {
+    let active = !view.state.is_empty() && view.state != "idle" && view.state != "incoming";
+    if active && view.group && view.conversation > 0 {
+        GROUP_CALL.with(|c| c.set(view.conversation));
+    }
+}
+
+/// Whether this device was in `conversation`'s call (asked once, when it ends).
+pub fn take_group_call(conversation: i64) -> bool {
+    GROUP_CALL.with(|c| {
+        let was = c.get() == conversation;
+        if was {
+            c.set(0);
+        }
+        was
+    })
 }
 
 #[derive(Clone, Default, Deserialize, PartialEq)]
@@ -58,6 +99,9 @@ pub struct Participant {
     /// Sharing their screen (0.8.1): shown in `remote-screen-{id}`.
     #[serde(default)]
     pub screen: bool,
+    /// 0.8.2: their microphone is off.
+    #[serde(default)]
+    pub muted: bool,
 }
 
 /// Whose screen the group stage shows large: 0 is this user's own.
@@ -262,6 +306,7 @@ fn GroupStage(call: CallView, wide: bool) -> Element {
                             }
                         }
                         div { class: "call-tile-label",
+                            if p.muted { ui::Icon { name: "micoff" } }
                             if p.screen { ui::Icon { name: "screen" } }
                             "{p.name}"
                             if !p.connected { " · connexion…" }
@@ -403,7 +448,10 @@ pub fn CallOverlay(call: Signal<CallView>, #[props(default)] wide: bool) -> Elem
                         ui::Avatar { name: call.peer.clone(), photo: peer_photo.clone(), animate: true }
                     }
                 }
-                div { class: "call-tile-label", "{call.peer}" }
+                div { class: "call-tile-label",
+                    if call.remote_muted { ui::Icon { name: "micoff" } }
+                    "{call.peer}"
+                }
             }
         };
 
@@ -614,6 +662,9 @@ pub fn CallOverlay(call: Signal<CallView>, #[props(default)] wide: bool) -> Elem
                 h2 { "{headline}" }
                 if connected {
                     div { class: "call-timer", id: "call-timer", "data-t": "0:00" }
+                    if call.remote_muted {
+                        div { class: "call-status call-muted", ui::Icon { name: "micoff" } " Micro coupé" }
+                    }
                 } else {
                     div { class: "call-status", "{status}" }
                 }

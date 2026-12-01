@@ -135,7 +135,7 @@ pub async fn put(State(state): State<AppState>, Auth(me): Auth, Json(input): Jso
             return Err(bad("Choisissez une vidéo."));
         }
         if size > limits::NOTE_VIDEO_BYTES {
-            return Err(media::too_large("Vidéo trop volumineuse (20 Mo au plus)."));
+            return Err(media::too_large("Vidéo trop volumineuse (100 Mo au plus)."));
         }
     }
     if !state.allow(me.id.to_string(), "note", 30, Duration::from_secs(86400)) {

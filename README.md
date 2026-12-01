@@ -64,9 +64,13 @@ during the image build.
 - `MIN_APP_VERSION` refuses older apps with `426 Upgrade Required` and makes legacy
   pre-0.7.0 plaintext tables read-only while apps migrate old data; any unmigrated
   plaintext left after 30 days is wiped automatically.
-- Per-user media storage quota defaults to 5 GB (`USER_QUOTA_MB=5120`), shared
-  across encrypted blobs and legacy media. Temporary large files up to 1 GB
-  expire after 24 hours and have their own server cap (`TEMP_QUOTA_MB=20480`).
+- Per-user media storage quota defaults to 15 GB (`USER_QUOTA_MB=15360`), shared
+  across encrypted blobs and legacy media; all users together 100 GB
+  (`TOTAL_QUOTA_MB=102400`). One file is at most 400 MB (`MAX_UPLOAD_MB=400`: files are
+  encrypted whole in the app's memory, so a phone needs well over 1 GB free to send
+  one that size). Temporary large files up to 5 GB expire after
+  24 hours and have their own server cap (`TEMP_QUOTA_MB=30720`). Stored files are also
+  copied once into the nightly backups, so plan about twice the total on disk.
 - All data is in the `goofychat_data` Docker volume. It includes `secret.key`, which
   signs music, photo and story links and encrypts the stored FileBrowser passwords.
   Losing it means everyone must link their photos again. The server backs it all up

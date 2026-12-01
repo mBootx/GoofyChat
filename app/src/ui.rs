@@ -39,6 +39,7 @@ pub fn Icon(name: &'static str) -> Element {
         "image" => "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3zM21 15l-5-5L5 21",
         "search" => "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16zM21 21l-4.3-4.3",
         "check" => "M20 6L9 17l-5-5",
+        "chart" => "M4 20V10M10 20V4M16 20v-7M22 20H2",
         "lock" => "M5 11h14v10H5zM8 11V7a4 4 0 0 1 8 0v4",
         "chevron" => "M9 18l6-6-6-6",
         "trash" => "M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6",

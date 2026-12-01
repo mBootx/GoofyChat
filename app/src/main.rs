@@ -16,6 +16,7 @@ mod local_store;
 mod music;
 mod nav;
 mod notes;
+mod notices;
 mod palette;
 mod particles;
 mod photos;
@@ -206,6 +207,7 @@ impl Ctx {
         self.stickers.set(vec![]);
         self.group_calls.set(HashMap::new());
         posts::reset();
+        notices::reset();
         music::stop("");
     }
 
@@ -446,10 +448,14 @@ impl Ctx {
                 self.load_blocked().await;
                 activity::load(self).await;
                 friends::load(self).await;
+                // 0.8.4: an edit made on another device while this socket was down sent
+                // its UserChanged to nobody here: read the own profile again.
+                e2ee::learn_own(self).await;
                 stories::load(self).await;
                 notes::load(self).await;
                 stickers::load(self).await;
                 posts::load(self).await;
+                notices::load(self).await;
                 let open = self.screen.peek().clone();
                 match open {
                     Screen::Chat(id) => {
@@ -550,17 +556,36 @@ impl Ctx {
             ServerEvent::PostLiked { id, likes, user, liked } => posts::on_liked(self, id, likes, user, liked),
             ServerEvent::PostCommented { comment, comments } => posts::on_commented(self, comment, comments),
             ServerEvent::PostCommentGone { post_id, id, comments } => posts::on_comment_gone(post_id, id, comments),
-            ServerEvent::GroupCall { conversation_id, call } => {
-                let mut calls = self.group_calls.write();
-                match call {
-                    Some(call) => {
-                        calls.insert(conversation_id, call);
+            ServerEvent::GroupCall { conversation_id, call, ended } => {
+                {
+                    let mut calls = self.group_calls.write();
+                    match call {
+                        Some(call) => {
+                            calls.insert(conversation_id, call);
+                        }
+                        None => {
+                            calls.remove(&conversation_id);
+                        }
                     }
-                    None => {
-                        calls.remove(&conversation_id);
+                }
+                // 0.8.2: the last one out writes the call's line, from the device that was in it.
+                if let Some(ended) = ended.filter(|e| e.last == self.my_id()) {
+                    if call::take_group_call(conversation_id) {
+                        let answered = ended.people > 1;
+                        let log = proto::CallLog {
+                            video: ended.video,
+                            group: true,
+                            duration_ms: if answered { (ended.ended_at - ended.since).max(1) } else { 0 },
+                            people: ended.people,
+                        };
+                        if let Err(e) = e2ee::send_call_log(self, conversation_id, log).await {
+                            web_sys::console::warn_1(&format!("[appel] ligne d'appel : {e}").into());
+                        }
                     }
                 }
             }
+            ServerEvent::Notice { notice, unread } => notices::on_notice(self, notice, unread),
+            ServerEvent::Notices { unread } => notices::on_notices(self, unread),
             ServerEvent::Outdated => {
                 let msg = "Cette version de Goofy Chat est trop ancienne : installez la mise à jour.";
                 *api::OUTDATED.write() = Some(msg.into());
@@ -733,9 +758,19 @@ fn App() -> Element {
         js::on_call_state(&callback);
         spawn(async move {
             while let Some(json) = states.next().await {
-                if let Ok(view) = serde_json::from_str::<call::CallView>(&json) {
+                if let Ok(mut view) = serde_json::from_str::<call::CallView>(&json) {
                     if !view.message.is_empty() {
                         ctx.notify(view.message.clone());
+                    }
+                    call::note_group_call(&view);
+                    // 0.8.2: a one-to-one call this device started is over: its line.
+                    if let Some(log) = view.log.take() {
+                        spawn(async move {
+                            let line = proto::CallLog { video: log.video, group: false, duration_ms: log.duration_ms, people: 2 };
+                            if let Err(e) = e2ee::send_call_log(ctx, log.conversation, line).await {
+                                web_sys::console::warn_1(&format!("[appel] ligne d'appel : {e}").into());
+                            }
+                        });
                     }
                     call.set(view);
                 }
@@ -874,11 +909,20 @@ fn UpdateBanner(update: Update) -> Element {
         busy.set(true);
         let url = url.clone();
         spawn(async move {
-            // On success the app closes while the installer runs.
-            if let Err(e) = js::install_update(&url).await {
-                busy.set(false);
-                let reason = e.as_string().unwrap_or_default();
-                ctx.notify(format!("Échec de la mise à jour. {reason}"));
+            match js::install_update(&url).await {
+                // 0.8.3 Windows: the browser downloads the installer; the user runs it.
+                Ok(answer) if answer.as_string().as_deref() == Some("browser") => {
+                    busy.set(false);
+                    ctx.update.set(None);
+                    ctx.notify("Le téléchargement s'ouvre dans votre navigateur : lancez le fichier pour installer la mise à jour.");
+                }
+                // Otherwise the app closes while the new version installs.
+                Ok(_) => {}
+                Err(e) => {
+                    busy.set(false);
+                    let reason = e.as_string().unwrap_or_default();
+                    ctx.notify(format!("Échec de la mise à jour. {reason}"));
+                }
             }
         });
     };

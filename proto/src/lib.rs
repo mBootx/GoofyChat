@@ -128,14 +128,14 @@ pub mod limits {
     /// Lines of a profile bio.
     pub const BIO_LINES: usize = 8;
     /// Profile photo, still or animated (GIF, WebP).
-    pub const AVATAR_BYTES: i64 = 8 * MB;
+    pub const AVATAR_BYTES: i64 = 100 * MB;
     /// Width and height of an avatar or banner image.
     pub const IMAGE_SIDE: u32 = 4096;
-    pub const BANNER_BYTES: i64 = 8 * MB;
+    pub const BANNER_BYTES: i64 = 100 * MB;
     /// Side of the still first frame generated for an animated avatar.
     pub const AVATAR_STILL_SIDE: u32 = 256;
-    pub const STORY_PHOTO_BYTES: i64 = 15 * MB;
-    pub const STORY_VIDEO_BYTES: i64 = 60 * MB;
+    pub const STORY_PHOTO_BYTES: i64 = 100 * MB;
+    pub const STORY_VIDEO_BYTES: i64 = 240 * MB;
     pub const STORY_VIDEO_MS: i64 = 30_000;
     /// How long a photo story stays on screen in the viewer.
     pub const STORY_PHOTO_MS: i64 = 5_000;
@@ -156,7 +156,7 @@ pub mod limits {
     // ---- 0.5.0 (docs/contract-0.5.0.md) ----
     /// Width and height of a sticker image (PNG or WebP with transparency).
     pub const STICKER_SIDE: u32 = 512;
-    pub const STICKER_BYTES: i64 = MB;
+    pub const STICKER_BYTES: i64 = 100 * MB;
     /// Stickers in one user's library.
     pub const STICKERS: usize = 200;
     /// Characters of a note.
@@ -170,20 +170,20 @@ pub mod limits {
     pub const NOTE_LIFETIME_MS: i64 = 24 * 3600 * 1000;
     /// A note's short video.
     pub const NOTE_VIDEO_MS: i64 = 10_000;
-    pub const NOTE_VIDEO_BYTES: i64 = 20 * MB;
+    pub const NOTE_VIDEO_BYTES: i64 = 100 * MB;
     /// Text and sticker layers over one photo or video.
     pub const LAYERS: usize = 20;
     /// Characters of one text layer.
     pub const LAYER_TEXT_CHARS: usize = 200;
 
     // ---- 0.6.0: profile customization, custom fonts, anthems, temp files ----
-    pub const FONT_BYTES: i64 = 5 * MB;
-    pub const ANTHEM_BYTES: i64 = 10 * MB;
+    pub const FONT_BYTES: i64 = 100 * MB;
+    pub const ANTHEM_BYTES: i64 = 100 * MB;
     pub const PROFILE_STICKERS: usize = 12;
     pub const PROFILE_BADGES: usize = 5;
     pub const PROFILE_LINKS: usize = 6;
     pub const GUESTBOOK_CHARS: usize = 200;
-    pub const TEMP_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+    pub const TEMP_FILE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
     pub const TEMP_CHUNK_BYTES: usize = 4 * 1024 * 1024;
     pub const TEMP_FILE_TTL_MS: i64 = 24 * 3600 * 1000;
 
@@ -192,7 +192,7 @@ pub mod limits {
     pub const POST_ITEMS: usize = 10;
     pub const POST_CAPTION_CHARS: usize = 2200;
     /// A post's video (the whole file is encrypted in memory).
-    pub const POST_VIDEO_BYTES: i64 = 95 * MB;
+    pub const POST_VIDEO_BYTES: i64 = 380 * MB;
     pub const POST_COMMENT_CHARS: usize = 500;
     /// Base64 length of one sealed comment.
     pub const POST_COMMENT_SEALED: usize = 8 * 1024;
@@ -200,6 +200,14 @@ pub mod limits {
     pub const POSTS_PAGE: usize = 20;
     /// Comments returned for one post (the newest ones).
     pub const POST_COMMENTS: usize = 500;
+    /// 0.8.2: mentions honoured in one comment.
+    pub const POST_COMMENT_MENTIONS: usize = 20;
+    /// 0.8.2: notifications kept and listed per user.
+    pub const NOTICES: usize = 100;
+    /// 0.8.2: polls.
+    pub const POLL_OPTIONS: usize = 10;
+    pub const POLL_QUESTION_CHARS: usize = 300;
+    pub const POLL_OPTION_CHARS: usize = 100;
 }
 
 // ---- 0.5.0: layers (text and stickers over a photo or video) ----
@@ -1320,6 +1328,15 @@ pub struct Message {
     /// E2EE migration: re-encrypted from pre-0.7.0 plaintext history ("importé").
     #[serde(default)]
     pub imported: bool,
+    /// 0.8.2, app only (from the encrypted content, never from the server): a shared post.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post: Option<SharedPost>,
+    /// 0.8.2, app only: a poll, with the votes so far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll: Option<Poll>,
+    /// 0.8.2, app only: a call's line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<CallLog>,
 }
 
 /// 0.7.0: what a system line in a conversation says.
@@ -1685,6 +1702,12 @@ pub struct Post {
     /// The caller likes it.
     pub liked: bool,
     pub comments: i64,
+    /// 0.8.2: shown first on its author's profile (one pinned post per author).
+    #[serde(default)]
+    pub pinned: bool,
+    /// 0.8.2: unix ms of the last caption edit.
+    #[serde(default)]
+    pub edited_at: Option<i64>,
 }
 
 /// `GET /api/posts?before=` and `GET /api/users/{id}/posts?before=`, newest first.
@@ -1692,6 +1715,10 @@ pub struct Post {
 pub struct PostPage {
     pub posts: Vec<Post>,
     pub next: Option<i64>,
+    /// 0.8.2, profiles only, first page only: the pinned post (also in `posts` where its
+    /// date puts it, on whichever page that is).
+    #[serde(default)]
+    pub pinned: Option<Post>,
 }
 
 /// A comment, sealed with the post author's audience key (purpose `post_comment`).
@@ -1702,6 +1729,116 @@ pub struct PostComment {
     pub author: User,
     pub created_at: i64,
     pub sealed: String,
+    /// 0.8.2: the comment it answers (same post).
+    #[serde(default)]
+    pub reply_to: Option<i64>,
+}
+
+/// 0.8.2: `POST /api/posts/{id}/comments`. `reply_to` and `mentions` are plaintext so the
+/// server can notify; the text stays sealed.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct NewPostComment {
+    pub blob: String,
+    #[serde(default)]
+    pub reply_to: Option<i64>,
+    /// Users mentioned with "@username"; only those who can see the post are notified.
+    #[serde(default)]
+    pub mentions: Vec<i64>,
+}
+
+/// 0.8.2: `PUT /api/posts/{id}/pin`.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default)]
+pub struct PinPost {
+    pub pinned: bool,
+}
+
+/// 0.8.2: what happened around the recipient's posts and comments (Activité tab).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeKind {
+    /// `actor` likes the recipient's post.
+    Like,
+    /// `actor` commented on the recipient's post.
+    Comment,
+    /// `actor` answered the recipient's comment.
+    Reply,
+    /// `actor` mentioned the recipient in a comment.
+    Mention,
+}
+
+/// 0.8.2: one notification. Comments are sealed, so their text is not part of it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Notice {
+    pub id: i64,
+    pub kind: NoticeKind,
+    pub actor: User,
+    pub post_id: i64,
+    /// The comment of `Comment`, `Reply` and `Mention`.
+    #[serde(default)]
+    pub comment_id: Option<i64>,
+    pub created_at: i64,
+    pub read: bool,
+}
+
+/// 0.8.2: `GET /api/notices`: the newest notifications and how many are unread.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Notices {
+    pub notices: Vec<Notice>,
+    pub unread: i64,
+}
+
+/// 0.8.2: a group call ended. The app of `last` (the last one to leave) writes the call
+/// line in the conversation, encrypted like any message.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct GroupCallEnded {
+    pub call_id: String,
+    pub video: bool,
+    /// Unix ms.
+    pub since: i64,
+    pub ended_at: i64,
+    /// Everyone who was in it at some point.
+    pub people: i64,
+    pub last: i64,
+}
+
+/// 0.8.2: a post shared in a conversation (inside the encrypted message). Whoever is not
+/// a friend of its author sees "Publication non disponible".
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct SharedPost {
+    pub post_id: i64,
+    pub author_id: i64,
+}
+
+/// 0.8.2: a poll in a group conversation (inside the encrypted message). `votes` is
+/// filled by the app from the vote events; senders leave it empty.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Poll {
+    pub question: String,
+    pub options: Vec<String>,
+    /// Several answers allowed.
+    pub multi: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub votes: Vec<PollVote>,
+}
+
+/// 0.8.2: one member's current answer to a poll (indexes into `Poll::options`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct PollVote {
+    pub user_id: i64,
+    pub choices: Vec<u32>,
+}
+
+/// 0.8.2: the line a call leaves in its conversation (inside the encrypted message).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct CallLog {
+    pub video: bool,
+    pub group: bool,
+    /// 0: nobody answered.
+    pub duration_ms: i64,
+    /// Group calls: everyone who was in it.
+    pub people: i64,
 }
 
 /// `PUT` / `DELETE /api/posts/{id}/like`.
@@ -1794,7 +1931,13 @@ pub enum ServerEvent {
     },
     /// 0.8.1: a group conversation's call started, changed (joined, left) or ended (none).
     /// Sent to its members, and after `Ready` for every call under way.
-    GroupCall { conversation_id: i64, call: Option<GroupCallInfo> },
+    GroupCall {
+        conversation_id: i64,
+        call: Option<GroupCallInfo>,
+        /// 0.8.2: set when the call just ended.
+        #[serde(default)]
+        ended: Option<GroupCallEnded>,
+    },
     /// 0.8.1: posts. Sent to the author and the author's friends.
     Post { post: Post },
     PostGone { id: i64 },
@@ -1802,6 +1945,11 @@ pub enum ServerEvent {
     PostLiked { id: i64, likes: i64, user: User, liked: bool },
     PostCommented { comment: PostComment, comments: i64 },
     PostCommentGone { post_id: i64, id: i64, comments: i64 },
+    /// 0.8.2: a new notification for the recipient, with their unread count.
+    Notice { notice: Notice, unread: i64 },
+    /// 0.8.2: the recipient's notifications were read or taken back (unliked, comment
+    /// deleted): their unread count now.
+    Notices { unread: i64 },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

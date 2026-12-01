@@ -5,7 +5,7 @@
 
 const MAX_SIDE = 1920;            // proto::limits::STORY_PHOTO_SIDE
 const JPEG_QUALITY = 0.85;
-const MAX_VIDEO_BYTES = 60 * 1024 * 1024; // proto::limits::STORY_VIDEO_BYTES
+const MAX_VIDEO_BYTES = 240 * 1024 * 1024; // proto::limits::STORY_VIDEO_BYTES
 const MAX_VIDEO_MS = 30000;       // proto::limits::STORY_VIDEO_MS
 const MIN_RECORD_MS = 700;        // shorter holds become a photo
 const VIDEO_TYPES = ["video/mp4", "video/webm", "video/quicktime"];
@@ -213,7 +213,7 @@ export async function storyRecordStop() {
   const base = (rec.mimeType || parts[0].type || "video/webm").split(";")[0];
   const mime = base === "video/mp4" ? "video/mp4" : "video/webm";
   const blob = new Blob(parts, { type: mime });
-  if (blob.size > MAX_VIDEO_BYTES) throw "Vidéo trop lourde (60 Mo max).";
+  if (blob.size > MAX_VIDEO_BYTES) throw "Vidéo trop lourde (240 Mo max).";
   return setPending(blob, mime === "video/mp4" ? "story.mp4" : "story.webm", true);
 }
 
@@ -282,7 +282,7 @@ export async function storyPick(inputId) {
   }
   if (type.startsWith("video/")) {
     if (!VIDEO_TYPES.includes(type)) throw "Format vidéo non pris en charge (MP4, WebM ou MOV).";
-    if (file.size > MAX_VIDEO_BYTES) throw "Vidéo trop lourde (60 Mo max).";
+    if (file.size > MAX_VIDEO_BYTES) throw "Vidéo trop lourde (240 Mo max).";
     const ms = await videoDuration(file);
     // Unreadable metadata: the server's worker checks the length.
     if (ms > MAX_VIDEO_MS + 500) throw "Vidéo trop longue (30 s max).";

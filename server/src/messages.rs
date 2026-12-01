@@ -138,6 +138,9 @@ impl From<MessageRow> for Message {
             temp_file,
             system: r.system.and_then(|json| serde_json::from_str(&json).ok()),
             imported: false,
+            post: None,
+            poll: None,
+            call: None,
         }
     }
 }

@@ -1,5 +1,19 @@
 # 0.8.2 plan (paused 2026-12-01, resume after 0.8.1 is live)
 
+## Progress (2026-12-01): code complete except Android, checked, NOT deployed/committed
+
+- proto, server (`notices.rs`, `posts.rs`, schema/migrate, group call `ended`) with tests
+  (`post_edits_pins_replies_and_notices`, `group_calls_are_a_mesh`): server 56/56 pass.
+- app: `notices.rs` (Activité section + badges on TabBar and the desktop pane toggle),
+  posts (share sheet + `SharedPostCard`, edit caption, pin, replies/mentions, drafts,
+  muted autoplay via `postAutoplay`), call lines (`bubble::CallLine`, 1:1 from bridge.js
+  `log`, group from `GroupCall.ended`), remote mute (Olm `mute` signal), polls
+  (`chat/polls.rs`, `bubble::PollCard`, votes as `Reaction.vote`). APP_VERSION 0.8.2.
+- App unit tests (not in check.sh) run by hand: `cd app && cargo test content` (4 pass).
+- Not done: Android `ChatService.kt` system notifications for notices (needs an APK, ask
+  the user). Until then Android gets them in-app only (badge + toast while open).
+- Untested on devices: everything above, plus 0.8.1's group screen share.
+
 Scope agreed with the user (see memory `next-update-posts-group-calls`):
 
 1. Likes / comments / replies / mentions in the Activité tab (+ unread badge) and system

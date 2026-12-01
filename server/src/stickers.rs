@@ -46,7 +46,7 @@ pub async fn list(State(state): State<AppState>, Auth(me): Auth) -> Result<Json<
 }
 
 fn not_a_sticker() -> Error {
-    bad("Un sticker est une image PNG ou WebP de 512 × 512 pixels et 1 Mo au plus.")
+    bad("Un sticker est une image PNG ou WebP de 512 × 512 pixels et 100 Mo au plus.")
 }
 
 /// Whether `user` may add this media to their library: they uploaded it, or it is shown

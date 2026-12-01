@@ -128,31 +128,33 @@ fn star_path(ctx: &CanvasRenderingContext2d, s: f64) {
     ctx.close_path();
 }
 
-fn draw_designed(ctx: &CanvasRenderingContext2d, c: &CustomParticles, accent: &str, parts: &mut [Particle], w: f64, h: f64, t: f64) {
+/// `k`: how many 60 Hz steps this frame covers (2 at the 30 fps the loop runs at).
+#[allow(clippy::too_many_arguments)]
+fn draw_designed(ctx: &CanvasRenderingContext2d, c: &CustomParticles, accent: &str, parts: &mut [Particle], w: f64, h: f64, t: f64, k: f64) {
     ctx.clear_rect(0.0, 0.0, w, h);
     let (cx, cy) = (w / 2.0, h / 2.0);
     let speed = c.speed.clamp(0.1, 4.0) as f64;
     for p in parts.iter_mut() {
         match c.direction.as_str() {
             "swirl" => {
-                p.angle += 0.004 * speed * (1.0 + 60.0 / (p.radius + 20.0));
+                p.angle += 0.004 * speed * (1.0 + 60.0 / (p.radius + 20.0)) * k;
                 p.x = cx + p.angle.cos() * p.radius;
                 p.y = cy + p.angle.sin() * p.radius * 0.8;
             }
             "burst" => {
-                p.x += p.vx;
-                p.y += p.vy;
+                p.x += p.vx * k;
+                p.y += p.vy * k;
                 if p.x < -20.0 || p.x > w + 20.0 || p.y < -20.0 || p.y > h + 20.0 {
                     p.x = cx;
                     p.y = cy;
                 }
             }
             _ => {
-                p.x += p.vx;
-                p.y += p.vy;
+                p.x += p.vx * k;
+                p.y += p.vy * k;
                 if c.direction == "float" {
-                    p.vx += (t * 0.0007 + p.phase).sin() * 0.004;
-                    p.vy += (t * 0.0009 + p.phase).cos() * 0.004;
+                    p.vx += (t * 0.0007 + p.phase).sin() * 0.004 * k;
+                    p.vy += (t * 0.0009 + p.phase).cos() * 0.004 * k;
                 }
                 if p.y > h + 20.0 {
                     p.y = -16.0;
@@ -168,7 +170,7 @@ fn draw_designed(ctx: &CanvasRenderingContext2d, c: &CustomParticles, accent: &s
         }
         let wobble = if c.wobble { (t * 0.002 + p.phase).sin() * p.size * 0.8 } else { 0.0 };
         if c.spin {
-            p.phase += p.spin;
+            p.phase += p.spin * k;
         }
         let alpha = if c.twinkle { 0.2 + 0.8 * (t * 0.003 + p.phase).sin().abs() } else { 0.85 };
         let color = design_color(c, accent, p);
@@ -292,6 +294,8 @@ fn spawn_particles(kind: &str, w: f64, h: f64) -> Vec<Particle> {
         .collect()
 }
 
+/// `k`: how many 60 Hz steps this frame covers, as in `draw_designed`.
+#[allow(clippy::too_many_arguments)]
 fn draw_frame(
     ctx: &CanvasRenderingContext2d,
     kind: &str,
@@ -300,14 +304,15 @@ fn draw_frame(
     w: f64,
     h: f64,
     t: f64,
+    k: f64,
 ) {
     ctx.clear_rect(0.0, 0.0, w, h);
     for p in parts.iter_mut() {
-        p.x += p.vx;
-        p.y += p.vy;
-        p.phase += p.spin;
+        p.x += p.vx * k;
+        p.y += p.vy * k;
+        p.phase += p.spin * k;
         if kind == "snow" || kind == "sakura" {
-            p.x += (t * 0.0015 + p.phase).sin() * 0.35;
+            p.x += (t * 0.0015 + p.phase).sin() * 0.35 * k;
         }
         if p.y > h + 16.0 {
             p.y = -12.0;
@@ -390,11 +395,33 @@ fn draw_frame(
 }
 
 /// One frame of either engine.
-fn draw(ctx: &CanvasRenderingContext2d, kind: &str, accent: &str, design: Option<&CustomParticles>, parts: &mut [Particle], w: f64, h: f64, t: f64) {
+#[allow(clippy::too_many_arguments)]
+fn draw(ctx: &CanvasRenderingContext2d, kind: &str, accent: &str, design: Option<&CustomParticles>, parts: &mut [Particle], w: f64, h: f64, t: f64, k: f64) {
     match design {
-        Some(c) => draw_designed(ctx, c, accent, parts, w, h, t),
-        None => draw_frame(ctx, kind, accent, parts, w, h, t),
+        Some(c) => draw_designed(ctx, c, accent, parts, w, h, t, k),
+        None => draw_frame(ctx, kind, accent, parts, w, h, t, k),
     }
+}
+
+/// 0.8.4: particles are drawn at 30 fps, not at the screen's rate (60 to 144 Hz). On Linux
+/// WebKitGTK draws the canvas on the CPU, so this halves the cost or better; `k` keeps the
+/// speed the same at any frame rate.
+const FRAME_MS: f64 = 1000.0 / 30.0;
+
+/// `<html data-idle>` (bridge.js): the window is hidden or not focused.
+fn idle() -> bool {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.document_element())
+        .is_some_and(|root| root.has_attribute("data-idle"))
+}
+
+/// What a particle canvas shows.
+#[derive(Clone, PartialEq)]
+struct Look {
+    kind: String,
+    color: String,
+    design: Option<CustomParticles>,
 }
 
 #[component]
@@ -412,20 +439,21 @@ pub fn ProfileParticles(
         let alive = alive.clone();
         use_drop(move || alive.borrow().set(false));
     }
+    // 0.8.4: what to draw, replaced on every render and read by the running loop, so the
+    // canvas stays and only its particles change. The editor's sliders used to rebuild the
+    // canvas (and start a new loop) on every step: the preview flickered and stuttered.
+    let look = use_hook(|| Rc::new(RefCell::new(None::<Look>)));
     if kind.is_empty() {
+        // The canvas goes away: so does its loop (it used to keep drawing, unseen).
+        alive.borrow().set(false);
+        *look.borrow_mut() = None;
         return rsx! {};
     }
-
-    let kind_eff = kind.clone();
-    let color_eff = color.clone();
     let design = designed(&kind, custom.as_ref());
-    let design_key = design.as_ref().map(|d| serde_json::to_string(d).unwrap_or_default()).unwrap_or_default();
-    let canvas_id = format!("particles-{kind_eff}");
+    *look.borrow_mut() = Some(Look { kind: kind.clone(), color: color.clone(), design });
 
     rsx! {
         canvas {
-            key: "{kind}-{color}-{design_key}",
-            id: "{canvas_id}",
             class: "profile-particles",
             aria_hidden: "true",
             onmounted: move |evt| {
@@ -443,19 +471,15 @@ pub fn ProfileParticles(
                 canvas.set_height(h as u32);
                 let Ok(Some(ctx_val)) = canvas.get_context("2d") else { return };
                 let Ok(ctx) = ctx_val.dyn_into::<CanvasRenderingContext2d>() else { return };
-                let mut parts = match &design {
-                    Some(c) => spawn_designed(c, w, h),
-                    None => spawn_particles(&kind_eff, w, h),
-                };
+                // Reduced motion: one still frame per change of look.
+                let reduced = reduced_motion();
+                let look = look.clone();
+                // The look being drawn and its particles.
+                let mut shown: Option<Look> = None;
+                let mut parts: Vec<Particle> = vec![];
+                // Time of the last drawn frame; None until the first one.
+                let mut last: Option<f64> = None;
 
-                if reduced_motion() {
-                    draw(&ctx, &kind_eff, &color_eff, design.as_ref(), &mut parts, w, h, 0.0);
-                    return;
-                }
-
-                let kind_loop = kind_eff.clone();
-                let color_loop = color_eff.clone();
-                let design_loop = design.clone();
                 let f: Rc<std::cell::RefCell<Option<Closure<dyn FnMut(f64)>>>> =
                     Rc::new(std::cell::RefCell::new(None));
                 let g = f.clone();
@@ -465,6 +489,37 @@ pub fn ProfileParticles(
                         let _ = f.borrow_mut().take();
                         return;
                     }
+                    let next = || {
+                        if let Some(win) = web_sys::window() {
+                            if let Some(cb) = f.borrow().as_ref() {
+                                let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
+                            }
+                        }
+                    };
+                    // Idle: draw nothing and restart the clock, so particles do not jump
+                    // when the window comes back.
+                    if idle() {
+                        last = None;
+                        next();
+                        return;
+                    }
+                    let changed = *look.borrow() != shown;
+                    if !changed {
+                        if reduced {
+                            next();
+                            return;
+                        }
+                        if last.is_some_and(|prev| t - prev < FRAME_MS - 2.0) {
+                            next();
+                            return;
+                        }
+                    }
+                    let k = match last {
+                        Some(prev) if !reduced => ((t - prev) / (1000.0 / 60.0)).min(4.0),
+                        _ if reduced => 0.0,
+                        _ => 1.0,
+                    };
+                    last = Some(t);
                     let cw = canvas.client_width() as f64;
                     let ch = canvas.client_height() as f64;
                     let (rw, rh) = if cw > 20.0 && ch > 20.0 {
@@ -476,12 +531,21 @@ pub fn ProfileParticles(
                     } else {
                         (w, h)
                     };
-                    draw(&ctx, &kind_loop, &color_loop, design_loop.as_ref(), &mut parts, rw, rh, t);
-                    if let Some(win) = web_sys::window() {
-                        if let Some(cb) = f.borrow().as_ref() {
-                            let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
-                        }
+                    if changed {
+                        shown = look.borrow().clone();
+                        parts = match &shown {
+                            Some(Look { design: Some(c), .. }) => spawn_designed(c, rw, rh),
+                            Some(l) => spawn_particles(&l.kind, rw, rh),
+                            None => vec![],
+                        };
                     }
+                    let Some(l) = &shown else {
+                        next();
+                        return;
+                    };
+                    let t = if reduced { 0.0 } else { t };
+                    draw(&ctx, &l.kind, &l.color, l.design.as_ref(), &mut parts, rw, rh, t, k);
+                    next();
                 }));
 
                 if let Some(win) = web_sys::window() {

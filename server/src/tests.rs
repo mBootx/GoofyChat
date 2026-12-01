@@ -338,7 +338,7 @@ async fn profile_photo() {
     assert_eq!(call(&app, "PUT", "/api/me", &alice, profile(&sound["id"])).await.0, StatusCode::BAD_REQUEST);
     let (status, refused) = call(&app, "PUT", "/api/me", &alice, profile(&broken["id"])).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "not decodable");
-    assert_eq!(refused["error"], "Choisissez une image JPEG, PNG, WebP ou GIF de 8 Mo au plus.");
+    assert_eq!(refused["error"], "Choisissez une image JPEG, PNG, WebP ou GIF de 100 Mo au plus.");
     assert_eq!(call(&app, "PUT", "/api/me", &alice, profile(&heic["id"])).await.0, StatusCode::BAD_REQUEST);
     let (status, user) = call(&app, "PUT", "/api/me", &alice, profile(&photo["id"])).await;
     assert_eq!((status, &user["avatar"], &user["avatar_still"]), (StatusCode::OK, &photo["id"], &Value::Null));
@@ -439,9 +439,11 @@ async fn profile_fields_and_banner() {
     let (_, banner) = upload(&app, &alice, "image/png", &png(30, 10)).await;
     let (_, gif) = upload(&app, &alice, "image/gif", &animated_gif()).await;
     let (_, theirs) = upload(&app, &bob, "image/png", &png(3, 1)).await;
-    let refused = put(json!({"display_name": "Alice", "banner_id": gif["id"]})).await;
-    assert_eq!(refused.1["error"], "Choisissez une bannière JPEG, PNG ou WebP de 8 Mo au plus.");
-    assert_eq!(put(json!({"display_name": "Alice", "banner_id": theirs["id"]})).await.0, StatusCode::BAD_REQUEST);
+    // 0.8.3: an animated GIF is a valid banner.
+    assert_eq!(put(json!({"display_name": "Alice", "banner_id": gif["id"]})).await.0, StatusCode::OK);
+    let refused = put(json!({"display_name": "Alice", "banner_id": theirs["id"]})).await;
+    assert_eq!(refused.0, StatusCode::BAD_REQUEST);
+    assert_eq!(refused.1["error"], "Choisissez une bannière JPEG, PNG, WebP ou GIF de 100 Mo au plus.");
     assert_eq!(put(json!({"display_name": "Alice", "banner_id": banner["id"]})).await.0, StatusCode::OK);
 
     let url = format!("/api/users/{alice_id}");
@@ -849,13 +851,24 @@ async fn group_calls_are_a_mesh() {
     let mut rx: Vec<_> = [alice_id, bob_id, eve_id, dan_id].iter().map(|&id| listen(&state, id)).collect();
     // 0.8.1: what Dan's "Rejoindre" bar is told.
     let mut dan_bar = listen(&state, dan_id);
+    // 0.8.2: the end of a call, for its line in the chat.
+    let mut dan_end = listen(&state, dan_id);
     let bar = |rx: &mut tokio::sync::mpsc::Receiver<proto::ServerEvent>| -> Vec<Option<Vec<i64>>> {
         drain(rx)
             .into_iter()
             .filter_map(|e| match e {
-                proto::ServerEvent::GroupCall { conversation_id, call } if conversation_id == conv => {
+                proto::ServerEvent::GroupCall { conversation_id, call, .. } if conversation_id == conv => {
                     Some(call.map(|c| c.participants))
                 }
+                _ => None,
+            })
+            .collect()
+    };
+    let ends = |rx: &mut tokio::sync::mpsc::Receiver<proto::ServerEvent>| -> Vec<proto::GroupCallEnded> {
+        drain(rx)
+            .into_iter()
+            .filter_map(|e| match e {
+                proto::ServerEvent::GroupCall { conversation_id, ended, .. } if conversation_id == conv => ended,
                 _ => None,
             })
             .collect()
@@ -920,6 +933,11 @@ async fn group_calls_are_a_mesh() {
     }
     assert!(state.group_calls.lock().unwrap().is_empty());
     assert_eq!(bar(&mut dan_bar).last(), Some(&None), "the bar goes when the call ends");
+    // 0.8.2: one summary, once; the last one out writes the call line.
+    let summary = ends(&mut dan_end);
+    assert_eq!(summary.len(), 1);
+    assert_eq!((summary[0].call_id.as_str(), summary[0].people, summary[0].last), ("c1", 3, eve_id));
+    assert!(summary[0].ended_at >= summary[0].since);
 
     // Joining an ended call says so.
     crate::ws::relay(&state, &d, sig("c1", A::Accept, None)).await;
@@ -942,6 +960,11 @@ async fn group_calls_are_a_mesh() {
     crate::ws::leave_group_calls(&state, &b).await;
     assert_eq!(seen(0), vec![(A::Hangup, bob_id, "c3".to_string())]);
     assert_eq!(state.group_calls.lock().unwrap()[&conv].participants, vec![alice_id]);
+    // The last one dropping off: the line falls to the last who hung up (none here).
+    ends(&mut dan_end);
+    crate::ws::leave_group_calls(&state, &a).await;
+    assert!(state.group_calls.lock().unwrap().is_empty());
+    assert!(ends(&mut dan_end).is_empty(), "nobody online to write the line");
 }
 
 #[test]
@@ -1419,7 +1442,10 @@ async fn sticker_library_and_sticker_messages() {
     let (_, wide) = upload(&app, &alice, "image/png", &png(513, 10)).await;
     let (status, refused) = add_sticker(&app, &alice, &wide["id"]).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(refused["error"], "Un sticker est une image PNG ou WebP de 512 × 512 pixels et 1 Mo au plus.");
+    assert_eq!(refused["error"], "Un sticker est une image PNG ou WebP de 512 × 512 pixels et 100 Mo au plus.");
+    let (_, sound) = upload(&app, &alice, "audio/ogg", b"ogg").await;
+    assert_eq!(add_sticker(&app, &alice, &sound["id"]).await.0, StatusCode::BAD_REQUEST);
+    // Too heavy (recorded size only; it then fills the test quota, so it comes last here).
     let (_, heavy) = upload(&app, &alice, "image/png", &png(8, 8)).await;
     sqlx::query("UPDATE media SET size = ? WHERE id = ?")
         .bind(proto::limits::STICKER_BYTES + 1)
@@ -1428,8 +1454,7 @@ async fn sticker_library_and_sticker_messages() {
         .await
         .unwrap();
     assert_eq!(add_sticker(&app, &alice, &heavy["id"]).await.0, StatusCode::BAD_REQUEST);
-    let (_, sound) = upload(&app, &alice, "audio/ogg", b"ogg").await;
-    assert_eq!(add_sticker(&app, &alice, &sound["id"]).await.0, StatusCode::BAD_REQUEST);
+    sqlx::query("UPDATE media SET size = 1 WHERE id = ?").bind(heavy["id"].as_str().unwrap()).execute(&state.db).await.unwrap();
     assert_eq!(add_sticker(&app, &alice, &json!("nope")).await.0, StatusCode::BAD_REQUEST);
 
     // WebP (with transparency) is fine, and a wrong declared type is corrected.
@@ -3190,10 +3215,11 @@ mod e2ee {
         let (_, feed) = call(&app, "GET", "/api/posts", &bob, Value::Null).await;
         assert_eq!((feed["posts"][1]["likes"].clone(), feed["posts"][1]["liked"].clone()), (json!(1), json!(true)));
 
-        // Comments: sealed, text only; the post's author may delete any of them.
+        // Comments: sealed, text only (files are not part of a comment); the post's author
+        // may delete any of them.
         let comments = format!("/api/posts/{id}/comments");
-        let with_file = json!({"blob": sealed_blob(1, "com"), "refs": [photo]});
-        assert_eq!(call(&app, "POST", &comments, &bob, with_file).await.0, StatusCode::BAD_REQUEST);
+        let garbage = json!({"blob": "pas du base64 !"});
+        assert_eq!(call(&app, "POST", &comments, &bob, garbage).await.0, StatusCode::BAD_REQUEST);
         let text = json!({"blob": sealed_blob(1, "joli"), "refs": []});
         assert_eq!(call(&app, "POST", &comments, &eve, text.clone()).await.0, StatusCode::NOT_FOUND);
         let (status, first) = call(&app, "POST", &comments, &bob, text.clone()).await;
@@ -3221,6 +3247,115 @@ mod e2ee {
         assert_eq!(send(&app, Request::builder().uri(&photo_url).body(Body::empty()).unwrap()).await.0, StatusCode::NOT_FOUND);
         let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM post_comments").fetch_one(&state.db).await.unwrap();
         assert_eq!(n, 0, "comments go with their post");
+    }
+
+    /// 0.8.2: one post alone, caption edits, pinning, comment replies and mentions, and
+    /// the notifications they make.
+    #[tokio::test]
+    async fn post_edits_pins_replies_and_notices() {
+        let mut state = app_state("", "").await;
+        {
+            let config = std::sync::Arc::make_mut(&mut state.config);
+            config.max_upload = 1_000_000;
+            config.user_quota = 1_000_000;
+        }
+        let app = api::router(state.clone());
+        let (alice, alice_id) = account(&app, "alice").await;
+        let (bob, bob_id) = account(&app, "bob").await;
+        let (carol, carol_id) = account(&app, "carol").await;
+        let (eve, eve_id) = account(&app, "eve").await;
+        befriend(&app, &alice, alice_id, &bob, "bob").await;
+        befriend(&app, &alice, alice_id, &carol, "carol").await;
+        let (_, old) = upload_blob(&app, &alice, crypto::media::encrypt(b"old").1).await;
+        let (_, new) = upload_blob(&app, &alice, crypto::media::encrypt(b"new").1).await;
+        let (old, new) = (old["id"].as_str().unwrap().to_string(), new["id"].as_str().unwrap().to_string());
+        let (_, post) = call(&app, "POST", "/api/posts", &alice, json!({"blob": sealed_blob(1, "v1"), "refs": [old]})).await;
+        let id = post["id"].as_i64().unwrap();
+        let url = format!("/api/posts/{id}");
+
+        // One post alone: friends of its author only.
+        assert_eq!(call(&app, "GET", &url, &bob, Value::Null).await.1["id"], json!(id));
+        assert_eq!(call(&app, "GET", &url, &eve, Value::Null).await.0, StatusCode::NOT_FOUND);
+
+        // Caption edit: author only; files no longer used are deleted.
+        let edit = json!({"blob": sealed_blob(1, "v2"), "refs": [new]});
+        assert_eq!(call(&app, "PUT", &url, &bob, edit.clone()).await.0, StatusCode::NOT_FOUND);
+        let mut bob_events = listen(&state, bob_id);
+        let (status, edited) = call(&app, "PUT", &url, &alice, edit).await;
+        assert_eq!(status, StatusCode::OK, "{edited}");
+        assert_eq!(edited["sealed"], sealed_blob(1, "v2"));
+        assert!(edited["edited_at"].as_i64().is_some());
+        assert!(drain(&mut bob_events).iter().any(|e| matches!(e, proto::ServerEvent::Post { post } if post.id == id)));
+        let blob = |b: &str| Request::builder().uri(format!("/api/blobs/{b}")).body(Body::empty()).unwrap();
+        assert_eq!(send(&app, blob(&old)).await.0, StatusCode::NOT_FOUND, "the replaced file is gone");
+        assert_eq!(send(&app, blob(&new)).await.0, StatusCode::OK);
+
+        // Pinning: one per author, named on the profile's first page.
+        let (_, second) = call(&app, "POST", "/api/posts", &alice, json!({"blob": sealed_blob(1, "deux"), "refs": []})).await;
+        let second = second["id"].as_i64().unwrap();
+        let profile = format!("/api/users/{alice_id}/posts");
+        assert_eq!(call(&app, "GET", &profile, &bob, Value::Null).await.1["pinned"], Value::Null);
+        let pin = |p: i64| format!("/api/posts/{p}/pin");
+        assert_eq!(call(&app, "PUT", &pin(id), &bob, json!({"pinned": true})).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(call(&app, "PUT", &pin(id), &alice, json!({"pinned": true})).await.1["pinned"], true);
+        assert_eq!(call(&app, "GET", &profile, &bob, Value::Null).await.1["pinned"]["id"], json!(id));
+        call(&app, "PUT", &pin(second), &alice, json!({"pinned": true})).await;
+        let (_, page) = call(&app, "GET", &profile, &bob, Value::Null).await;
+        assert_eq!(page["pinned"]["id"], json!(second));
+        assert_eq!(page["posts"][1]["pinned"], false, "the first one was unpinned");
+        call(&app, "PUT", &pin(second), &alice, json!({"pinned": false})).await;
+        assert_eq!(call(&app, "GET", &profile, &bob, Value::Null).await.1["pinned"], Value::Null);
+
+        // Likes notify the author; taking one back takes the notification back.
+        let mut alice_events = listen(&state, alice_id);
+        let like = format!("{url}/like");
+        call(&app, "PUT", &like, &bob, Value::Null).await;
+        call(&app, "PUT", &like, &alice, Value::Null).await;
+        let (_, notices) = call(&app, "GET", "/api/notices", &alice, Value::Null).await;
+        assert_eq!(notices["unread"], 1, "her own like does not notify her");
+        assert_eq!((notices["notices"][0]["kind"].clone(), notices["notices"][0]["actor"]["id"].clone()), (json!("like"), json!(bob_id)));
+        assert!(drain(&mut alice_events).iter().any(|e| matches!(e, proto::ServerEvent::Notice { unread: 1, .. })));
+        call(&app, "DELETE", &like, &bob, Value::Null).await;
+        assert_eq!(call(&app, "GET", "/api/notices", &alice, Value::Null).await.1["unread"], 0);
+        assert!(drain(&mut alice_events).iter().any(|e| matches!(e, proto::ServerEvent::Notices { unread: 0 })));
+
+        // Comments: the author hears of each; a reply tells the comment's author; mentions
+        // reach those who can see the post, once each.
+        let comments = format!("{url}/comments");
+        let (_, first) = call(&app, "POST", &comments, &bob, json!({"blob": sealed_blob(1, "c1")})).await;
+        let first_id = first["id"].as_i64().unwrap();
+        let reply = json!({"blob": sealed_blob(1, "c2"), "reply_to": first_id, "mentions": [carol_id, eve_id, bob_id, alice_id]});
+        let (status, answer) = call(&app, "POST", &comments, &alice, reply).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["reply_to"], json!(first_id));
+        let kinds = |token: String| {
+            let app = app.clone();
+            async move {
+                let (_, n) = call(&app, "GET", "/api/notices", &token, Value::Null).await;
+                n["notices"].as_array().unwrap().iter().map(|n| n["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(kinds(alice.clone()).await, vec!["comment".to_string()], "Bob's comment; not her own reply");
+        assert_eq!(kinds(bob.clone()).await, vec!["reply".to_string()], "a reply, not also a mention");
+        assert_eq!(kinds(carol.clone()).await, vec!["mention".to_string()]);
+        assert!(kinds(eve.clone()).await.is_empty(), "Eve cannot see the post");
+        let elsewhere = json!({"blob": sealed_blob(1, "c3"), "reply_to": 999_999});
+        assert_eq!(call(&app, "POST", &comments, &carol, elsewhere).await.0, StatusCode::BAD_REQUEST);
+        let (_, list) = call(&app, "GET", &comments, &carol, Value::Null).await;
+        assert_eq!(list[1]["reply_to"], json!(first_id));
+
+        // Reading all of them; deleting a comment takes its notifications back.
+        assert_eq!(call(&app, "POST", "/api/notices/read", &carol, Value::Null).await.0, StatusCode::NO_CONTENT);
+        let (_, n) = call(&app, "GET", "/api/notices", &carol, Value::Null).await;
+        assert_eq!((n["unread"].clone(), n["notices"][0]["read"].clone()), (json!(0), json!(true)));
+        call(&app, "DELETE", &format!("{comments}/{}", answer["id"]), &alice, Value::Null).await;
+        assert!(kinds(bob.clone()).await.is_empty());
+        assert!(kinds(carol.clone()).await.is_empty());
+
+        // Deleting the post takes the rest.
+        call(&app, "DELETE", &url, &alice, Value::Null).await;
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM notices").fetch_one(&state.db).await.unwrap();
+        assert_eq!(n, 0);
     }
 }
 

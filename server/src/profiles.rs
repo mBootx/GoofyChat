@@ -172,7 +172,7 @@ async fn fix_mime(state: &AppState, id: &str, declared: &str, info: &imaging::In
 
 /// Checks a new profile photo; returns the PNG still when it is animated.
 async fn check_avatar(state: &AppState, user: i64, id: &str) -> Result<Option<Vec<u8>>> {
-    let refused = || bad("Choisissez une image JPEG, PNG, WebP ou GIF de 8 Mo au plus.");
+    let refused = || bad("Choisissez une image JPEG, PNG, WebP ou GIF de 100 Mo au plus.");
     let (mime, size) = owned(state, user, id).await?.ok_or_else(refused)?;
     if !matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp" | "image/gif")
         || size > limits::AVATAR_BYTES
@@ -194,21 +194,18 @@ async fn check_font(state: &AppState, user: i64, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// 0.8.3: animated banners (GIF, animated WebP) are allowed.
 async fn check_banner(state: &AppState, user: i64, id: &str) -> Result<()> {
-    let refused = || bad("Choisissez une bannière JPEG, PNG ou WebP de 8 Mo au plus.");
+    let refused = || bad("Choisissez une bannière JPEG, PNG, WebP ou GIF de 100 Mo au plus.");
     let (mime, size) = owned(state, user, id).await?.ok_or_else(refused)?;
-    if !matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp") || size > limits::BANNER_BYTES {
+    if !matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp" | "image/gif") || size > limits::BANNER_BYTES {
         return Err(refused());
     }
     let bytes = media::read(state, id).await?;
-    let info = imaging::run(state, move || {
-        imaging::probe(&bytes).filter(|i| i.format != image::ImageFormat::WebP || !imaging::webp_animated(&bytes))
-    })
-    .await?
-    .filter(|i| {
-        i.format != image::ImageFormat::Gif && i.width <= limits::IMAGE_SIDE && i.height <= limits::IMAGE_SIDE
-    })
-    .ok_or_else(refused)?;
+    let info = imaging::run(state, move || imaging::probe(&bytes))
+        .await?
+        .filter(|i| i.width <= limits::IMAGE_SIDE && i.height <= limits::IMAGE_SIDE)
+        .ok_or_else(refused)?;
     fix_mime(state, id, &mime, &info).await
 }
 

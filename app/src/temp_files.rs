@@ -56,7 +56,7 @@ pub async fn upload_large_file(
 ) -> Result<TempFile, String> {
     let total = file.size() as u64;
     if total == 0 || total > limits::TEMP_FILE_BYTES {
-        return Err("Taille autorisée : entre 1 octet et 1 Go.".into());
+        return Err("Taille autorisée : entre 1 octet et 5 Go.".into());
     }
     let name = file.name();
     let mime = file.type_();

@@ -146,7 +146,18 @@ pub fn Bubble(
         class.push_str(" lifted");
     }
     let reactions = tally(m, me);
-    let runs = if m.body.contains('@') { mention_runs(&m.body, &members) } else { vec![(m.body.clone(), None)] };
+    // 0.8.2: the text of a poll or a shared post is only the fallback for older apps
+    // (a shared post keeps the sender's own words, above the last line).
+    let text = if m.deleted {
+        String::new()
+    } else if m.poll.is_some() {
+        String::new()
+    } else if m.post.is_some() {
+        m.body.rsplit_once('\n').map(|(note, _)| note.to_string()).unwrap_or_default()
+    } else {
+        m.body.clone()
+    };
+    let runs = if text.contains('@') { mention_runs(&text, &members) } else { vec![(text.clone(), None)] };
     let edited = m.edited_at.is_some() && !m.deleted;
     let pops = (heart > 0).then_some(heart);
     let style = if color.is_empty() || mine || sticker { String::new() } else { super::colors::bubble_style(&color) };
@@ -199,7 +210,13 @@ pub fn Bubble(
             if let Some(tf) = m.temp_file.clone().filter(|_| !m.deleted) {
                 TempFileCard { file: tf, mine }
             }
-            if !m.body.is_empty() {
+            if let Some(shared) = m.post.clone().filter(|_| !m.deleted) {
+                crate::posts::SharedPostCard { post_id: shared.post_id }
+            }
+            if m.poll.is_some() && !m.deleted {
+                PollCard { message: m.clone(), locked }
+            }
+            if !text.is_empty() {
                 div { class: "text",
                     for (text, who) in runs {
                         if let Some(user) = who {
@@ -238,6 +255,87 @@ pub fn Bubble(
             for n in pops {
                 span { key: "{n}", class: "heart-pop", aria_hidden: "true", "❤️" }
             }
+        }
+    }
+}
+
+/// 0.8.2: a poll: its answers with their share of the votes; a tap answers (again to take
+/// it back; several answers when the poll allows it).
+#[component]
+fn PollCard(message: Message, locked: bool) -> Element {
+    let ctx = use_context::<Ctx>();
+    let me = ctx.my_id();
+    let Some(poll) = message.poll.clone() else { return rsx! {} };
+    let (conversation, target) = (message.conversation_id, message.id);
+    let mine: Vec<u32> = poll.votes.iter().find(|v| v.user_id == me).map(|v| v.choices.clone()).unwrap_or_default();
+    let voters = poll.votes.len();
+    let counts: Vec<usize> =
+        (0..poll.options.len() as u32).map(|i| poll.votes.iter().filter(|v| v.choices.contains(&i)).count()).collect();
+    let summary = match voters {
+        0 => "Aucun vote".to_string(),
+        1 => "1 vote".to_string(),
+        n => format!("{n} votes"),
+    };
+    rsx! {
+        div { class: "poll",
+            div { class: "poll-question", Icon { name: "chart" } " {poll.question}" }
+            div { class: "poll-kind hint", if poll.multi { "Plusieurs réponses possibles" } else { "Une seule réponse" } }
+            for (i, option) in poll.options.iter().cloned().enumerate() {
+                {
+                    let index = i as u32;
+                    let chosen = mine.contains(&index);
+                    let count = counts[i];
+                    let pct = if voters == 0 { 0 } else { count * 100 / voters };
+                    let multi = poll.multi;
+                    let current = mine.clone();
+                    rsx! {
+                        button { key: "{i}", class: if chosen { "poll-option on" } else { "poll-option" }, disabled: locked,
+                            onclick: move |e: MouseEvent| {
+                                e.stop_propagation();
+                                let mut next = current.clone();
+                                if let Some(at) = next.iter().position(|&c| c == index) {
+                                    next.remove(at);
+                                } else if multi {
+                                    next.push(index);
+                                } else {
+                                    next = vec![index];
+                                }
+                                crate::e2ee::vote(ctx, conversation, target, next);
+                            },
+                            span { class: "poll-fill", style: "width: {pct}%" }
+                            span { class: "poll-check", if chosen { Icon { name: "check" } } }
+                            span { class: "poll-label", "{option}" }
+                            span { class: "poll-count", "{count}" }
+                        }
+                    }
+                }
+            }
+            div { class: "poll-summary hint", "{summary}" }
+        }
+    }
+}
+
+/// 0.8.2: the line a call leaves, centered like a system line. A missed call stands out.
+#[component]
+pub fn CallLine(message: Message) -> Element {
+    let ctx = use_context::<Ctx>();
+    let Some(log) = message.call.clone() else { return rsx! {} };
+    let missed = log.duration_ms == 0;
+    let mine = message.sender.id == ctx.my_id();
+    let mut text = crate::e2ee::call_log_text(&log).trim_start_matches("📞 ").to_string();
+    if missed && !log.group {
+        text = if mine { "Appel sans réponse".into() } else { format!("Appel manqué de {}", message.sender.display_name) };
+        if log.video {
+            text = text.replacen("Appel", "Appel vidéo", 1);
+        }
+    }
+    let class = if missed { "system-line call-line missed" } else { "system-line call-line" };
+    let icon = if log.video { "video" } else { "phone" };
+    let line = format!("{text} · {}", ui::time(message.created_at));
+    rsx! {
+        div { class, role: "note",
+            Icon { name: icon }
+            "{line}"
         }
     }
 }
@@ -384,7 +482,14 @@ pub fn MessageMenu(
     let mut confirm_delete = use_signal(|| false);
     let m = message.clone();
     let mine = m.sender.id == me;
-    let editable = mine && !m.deleted && m.track.is_none() && !m.body.is_empty() && !locked;
+    let editable = mine
+        && !m.deleted
+        && m.track.is_none()
+        && !m.body.is_empty()
+        && !locked
+        && m.poll.is_none()
+        && m.post.is_none()
+        && m.call.is_none();
     let copy_text = m.body.clone();
     let delete_path = format!("/api/messages/{}", m.id);
     // 0.5.0: someone else's sticker that is not in the library yet.

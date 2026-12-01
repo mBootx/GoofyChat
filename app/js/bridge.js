@@ -124,6 +124,20 @@ function activeNow() { return !!tauri || !document.hidden; }
 function sendActive() { send({ type: "active", active: activeNow() }); }
 document.addEventListener("visibilitychange", () => { if (token && !tauri) sendActive(); });
 
+// 0.8.4: <html data-idle> while the window is hidden or not focused. motion.css pauses
+// every looping animation and particles.rs stops drawing, so an app left open behind
+// other windows costs no CPU (WebKitGTK on Linux paints on the CPU).
+// Touch screens go by visibility only: an Android WebView may not hold focus until touched.
+const byFocus = !matchMedia("(pointer: coarse)").matches;
+function markIdle() {
+  const idle = document.hidden || (byFocus && !document.hasFocus());
+  document.documentElement.toggleAttribute("data-idle", idle);
+}
+window.addEventListener("focus", markIdle);
+window.addEventListener("blur", markIdle);
+document.addEventListener("visibilitychange", markIdle);
+markIdle();
+
 export function scrollBottom(id) {
   requestAnimationFrame(() => requestAnimationFrame(() => {
     const el = document.getElementById(id);
@@ -221,8 +235,10 @@ export async function checkUpdate() {
     return ""; // offline or rate limited: the next check will tell
   }
 }
+// Resolves to "restart" (the app quits), "browser" (0.8.3 Windows: the installer opened
+// in the browser), or undefined from shells before 0.8.3.
 export async function installUpdate(url) {
-  try { await invoke("install_update", { url }); } catch (e) { throw String(e); }
+  try { return await invoke("install_update", { url }); } catch (e) { throw String(e); }
 }
 export async function getAutostart() {
   if (!tauri) return false;
@@ -565,6 +581,9 @@ const REASONS = {
   offline: "Votre correspondant a été déconnecté.",
 };
 
+// Set by `end` for the idle report that follows, then cleared.
+let endedLog = null;
+
 function publish(message = "") {
   trace("état :", call?.state || "idle", message);
   ringer(call?.state === "incoming");
@@ -593,8 +612,11 @@ function publish(message = "") {
         speakingRemote: !!call.speakingRemote,
         remoteCamera: !!call.remoteCamera,
         since: call.since || 0,
+        remoteMuted: !!call.remoteMuted,
       }
     : {
+        // 0.8.2: a one-to-one call this device started is over: Rust writes its line.
+        log: endedLog,
         state: "idle",
         video: false,
         peer: "",
@@ -611,6 +633,7 @@ function publish(message = "") {
         remoteCamera: false,
         since: 0,
       }));
+  endedLog = null;
 }
 
 function updateCallTimer(since) {
@@ -709,7 +732,8 @@ function stopSpeaking(current) {
   }
 }
 
-const OLM_CALL_ACTIONS = new Set(["offer", "answer", "ice", "screen"]);
+// 0.8.2: "mute" `{ muted }` tells the others this side's microphone is off (or on again).
+const OLM_CALL_ACTIONS = new Set(["offer", "answer", "ice", "screen", "mute"]);
 
 function sendEncryptedCall(peerId, sig, owner) {
   if (!window.GoofyCrypto?.sendCall) {
@@ -751,6 +775,15 @@ function end(message) {
   }
   call = null;
   try { window.GoofyNative?.call(false, false); } catch (e) { console.warn("[appel] service Android :", e); }
+  // The caller's device writes the line of a one-to-one call (group calls: the server
+  // names who writes it when the call ends).
+  if (!ending.group && ending.outgoing && ending.conversation) {
+    endedLog = {
+      conversation: ending.conversation,
+      video: !!ending.video,
+      durationMs: ending.since ? Math.max(1, Date.now() - ending.since) : 0,
+    };
+  }
   publish(message || "Appel terminé.");
 }
 
@@ -920,6 +953,8 @@ function connectionChanged(current) {
       startSpeaking(current);
       if (current.state !== "connected") {
         current.state = "connected";
+        // Muted before the other side picked up: say so now.
+        if (current.muted) tellMuted(current);
         publish();
       }
       break;
@@ -994,7 +1029,7 @@ export async function startCall(conversation, peer, video, avatar, peerId) {
   const current = {
     id: crypto.randomUUID(), conversation, peer, video, state: "calling", queued: [],
     avatar: avatar || null, peerId: peerId || 0,
-    remoteScreenStreamId: null,
+    remoteScreenStreamId: null, outgoing: true,
   };
   call = current;
   publish();
@@ -1056,7 +1091,20 @@ export function toggleMute() {
   call.muted = !call.muted;
   call.local.getAudioTracks().forEach((t) => (t.enabled = !call.muted));
   if (call.muted) call.speakingLocal = false;
+  tellMuted(call);
   publish();
+}
+
+// 0.8.2: the others show a crossed-out microphone on this side's tile.
+function tellMuted(current, onlyPeer = null) {
+  const payload = { muted: !!current.muted };
+  if (!current.group) {
+    if (current.state === "connected" || current.pc) signal("mute", payload, current);
+    return;
+  }
+  for (const peer of current.peers.values()) {
+    if (peer.pc && (onlyPeer === null || onlyPeer === peer)) groupSignal(current, "mute", peer.id, payload);
+  }
 }
 
 export function toggleCamera() {
@@ -1188,6 +1236,9 @@ async function handleSignal(from, s) {
   if (!current || current.id !== s.call_id) return;
   const why = REASONS[s.payload?.reason];
   switch (s.action) {
+    case "mute":
+      current.remoteMuted = !!s.payload?.muted;
+      return publish();
     case "reject":
       return end(why || "Appel refusé.");
     case "hangup":
@@ -1301,6 +1352,7 @@ function groupParticipants(current) {
     camera: !!p.camera,
     connected: p.state === "connected",
     screen: !!p.screen,
+    muted: !!p.muted,
   }));
 }
 
@@ -1464,6 +1516,8 @@ async function groupPeer(current, user, offerer) {
         }
         // Sharing the screen already: this newcomer gets it too (renegotiates).
         shareScreenWith(current, peer);
+        // Muted already: the newcomer shows it.
+        if (current.muted) tellMuted(current, peer);
         publish();
         break;
       case "disconnected":
@@ -1609,6 +1663,14 @@ async function handleGroupSignal(from, s) {
     case "ice": {
       const peer = current.peers.get(from.id);
       if (peer) return groupCandidate(peer, s.payload);
+      return;
+    }
+    case "mute": {
+      const peer = current.peers.get(from.id);
+      if (peer) {
+        peer.muted = !!s.payload?.muted;
+        publish();
+      }
       return;
     }
     case "screen": {

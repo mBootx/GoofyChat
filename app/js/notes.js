@@ -7,7 +7,7 @@
 // Two slots: `draft` is the clip being reviewed in the capture view, `pending` the clip the
 // note will use (accepted with notesAccept, uploaded on "Partager").
 
-const MAX_VIDEO_BYTES = 20 * 1024 * 1024; // proto::limits::NOTE_VIDEO_BYTES
+const MAX_VIDEO_BYTES = 100 * 1024 * 1024; // proto::limits::NOTE_VIDEO_BYTES
 const MAX_VIDEO_MS = 10000;               // proto::limits::NOTE_VIDEO_MS
 const PICK_TOLERANCE_MS = 500;            // gallery files up to 10.5 s
 const MIN_RECORD_MS = 500;
@@ -194,7 +194,7 @@ export async function notesRecordStop() {
   const base = (rec.mimeType || parts[0].type || "video/webm").split(";")[0];
   const mime = base === "video/mp4" ? "video/mp4" : "video/webm";
   const blob = new Blob(parts, { type: mime });
-  if (blob.size > MAX_VIDEO_BYTES) throw "Vidéo trop lourde (20 Mo max).";
+  if (blob.size > MAX_VIDEO_BYTES) throw "Vidéo trop lourde (100 Mo max).";
   return setDraft(blob, mime === "video/mp4" ? "note.mp4" : "note.webm");
 }
 
@@ -245,7 +245,7 @@ export async function notesPick(inputId) {
   if (!file) return "";
   const type = typeOf(file);
   if (!type.startsWith("video/")) throw "Choisis une vidéo.";
-  if (file.size > MAX_VIDEO_BYTES) throw "Vidéo trop lourde (20 Mo max).";
+  if (file.size > MAX_VIDEO_BYTES) throw "Vidéo trop lourde (100 Mo max).";
   const ms = await videoDuration(file);
   if (!isFinite(ms)) throw "Impossible de lire cette vidéo.";
   if (ms > MAX_VIDEO_MS + PICK_TOLERANCE_MS) throw "Vidéo trop longue (10 s max).";

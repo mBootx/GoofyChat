@@ -22,7 +22,7 @@ use std::{
 use tokio::{io::AsyncWriteExt, process::Command};
 
 /// Largest input the server hands out (a story video upload).
-const INPUT_BYTES: u64 = 61 * 1024 * 1024;
+const INPUT_BYTES: u64 = proto::limits::STORY_VIDEO_BYTES as u64 + 1024 * 1024;
 /// Largest main output the server accepts.
 const MAIN_BYTES: u64 = 40 * 1024 * 1024;
 /// ffmpeg/ffprobe runs are killed after this.

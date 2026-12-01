@@ -7,6 +7,7 @@ mod colors;
 mod composer;
 mod members;
 mod pins;
+pub mod polls;
 
 use crate::{
     api, js,
@@ -386,7 +387,8 @@ pub fn Chat(id: i64) -> Element {
                     button { class: "icon", title: "Retour", onclick: move |_| js::pop_screen(), Icon { name: "back" } }
                 }
                 // One-to-one: the profile; group: the members.
-                button { class: "chat-who", title: if group { "Membres" } else { "Profil" },
+                // fx-live: the peer's frame and name effects play here (lists show them still).
+                button { class: "chat-who fx-live", title: if group { "Membres" } else { "Profil" },
                     onclick: move |_| match peer_id {
                         Some(user) => ctx.open(Screen::Profile(user)),
                         None => menu.set(true),
@@ -473,7 +475,7 @@ pub fn Chat(id: i64) -> Element {
                         let mine = m.sender.id == me;
                         // Groups: others' messages get their color and, at the end of a
                         // run from the same person, their photo.
-                        let in_group = group && !mine && m.system.is_none();
+                        let in_group = group && !mine && m.system.is_none() && m.call.is_none();
                         let color = conversation
                             .as_ref()
                             .filter(|_| in_group)
@@ -496,6 +498,8 @@ pub fn Chat(id: i64) -> Element {
                                 }
                                 if m.system.is_some() {
                                     pins::SystemLine { message: m.clone(), on_jump: jump }
+                                } else if m.call.is_some() && !m.deleted {
+                                    bubble::CallLine { message: m.clone() }
                                 } else if in_group {
                                     div { class: "group-row",
                                         if last_of_run {

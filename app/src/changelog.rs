@@ -3,7 +3,7 @@
 use crate::{local_store, ui::Icon};
 use dioxus::prelude::*;
 
-pub const APP_VERSION: &str = "0.8.1";
+pub const APP_VERSION: &str = "0.8.3";
 const SEEN_KEY: &str = "goofychat.changelog_seen";
 
 pub struct Release {
@@ -14,6 +14,33 @@ pub struct Release {
 }
 
 pub const CHANGELOG: &[Release] = &[
+    Release {
+        version: "0.8.3",
+        date: "2026-12-01",
+        title: "Corrections & plus d'espace",
+        items: &[
+            ("Accueil", "La rangée de vos amis en haut de l'Accueil ne disparaît plus sous les publications."),
+            ("15 Go par personne", "Votre espace de stockage passe de 5 à 15 Go."),
+            ("Bannières animées", "Votre bannière de profil peut maintenant être un GIF animé."),
+            ("Fichiers plus lourds", "100 Mo au moins partout (photo de profil, bannière, notes, stickers, polices, hymne, sonnerie), 400 Mo par fichier en discussion, vidéos de publication jusqu'à 380 Mo, de story jusqu'à 240 Mo, et gros fichiers jusqu'à 5 Go."),
+        ],
+    },
+    Release {
+        version: "0.8.2",
+        date: "2026-12-01",
+        title: "Notifications, sondages & plus",
+        items: &[
+            ("Notifications", "Les j'aime, commentaires, réponses et mentions sur vos publications s'affichent dans Activité, avec un badge."),
+            ("Répondre et mentionner", "Répondez à un commentaire et mentionnez vos amis avec @ : ils sont prévenus."),
+            ("Modifier et épingler", "Modifiez la légende d'une publication et épinglez-en une en haut de votre profil."),
+            ("Envoyer une publication", "Envoyez une publication dans une discussion. Seuls les amis de son auteur peuvent l'ouvrir."),
+            ("Brouillons", "Fermer la création d'une publication garde votre brouillon pour plus tard."),
+            ("Vidéos automatiques", "Les vidéos du fil se lancent sans le son quand elles sont à l'écran."),
+            ("Sondages", "Créez un sondage dans un groupe (trombone → Sondage), chiffré de bout en bout."),
+            ("Historique des appels", "Chaque appel laisse une ligne dans la discussion : durée, ou appel manqué."),
+            ("Micro coupé", "Pendant un appel, une icône indique qui a coupé son micro."),
+        ],
+    },
     Release {
         version: "0.8.1",
         date: "2026-12-01",

@@ -13,7 +13,7 @@ use web_sys::{Blob, BlobPropertyBag, FontFace, Url};
 const APP_FONT_KEY: &str = "app_custom_font";
 const APP_FONT_META_KEY: &str = "goofychat.app_font_meta";
 const APP_FONT_FAMILY: &str = "GC-App-Custom";
-const MAX_APP_FONT_BYTES: usize = 10 * 1024 * 1024;
+const MAX_APP_FONT_BYTES: usize = 100 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AppFontMeta {
@@ -111,7 +111,7 @@ pub async fn init_app_font() {
 
 pub async fn import_app_font(file: web_sys::File) -> Result<AppFontMeta, String> {
     if file.size() > MAX_APP_FONT_BYTES as f64 {
-        return Err("Police trop volumineuse (10 Mo max).".into());
+        return Err("Police trop volumineuse (100 Mo max).".into());
     }
     let bytes = local_store::read_file_bytes(&file).await?;
     load_font_from_bytes(APP_FONT_FAMILY, &bytes).await?;

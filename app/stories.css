@@ -25,6 +25,14 @@
   flex-direction: column;
   gap: 16px;
 }
+/* The home pages scroll as flex columns: since the posts feed made them taller than the
+   screen, blocks with their own overflow (the friends row scrolls sideways, the desktop
+   card clips) were squeezed to nothing. Nothing in them may shrink. */
+.home-scroll > *,
+.home-body > *,
+.desktop-home-inner > * {
+  flex-shrink: 0;
+}
 
 .desktop-home {
   overflow-y: auto;
@@ -146,6 +154,7 @@
 /* ---------- StoriesRow ---------- */
 
 .stories-row {
+  flex: none;
   display: flex;
   align-items: flex-start;
   gap: 14px;

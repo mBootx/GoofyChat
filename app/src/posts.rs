@@ -29,6 +29,9 @@ extern "C" {
     /// JSON array of `{ media, poster, video, width, height, duration_ms }`.
     #[wasm_bindgen(catch, js_name = postUpload)]
     async fn upload(on_progress: &JsValue) -> Result<JsValue, JsValue>;
+    /// 0.8.2: muted autoplay while on screen.
+    #[wasm_bindgen(js_name = postAutoplay)]
+    fn autoplay(id: &str);
 }
 
 const FILE_ID: &str = "post-files";
@@ -65,11 +68,22 @@ struct Thread {
 
 static THREAD: GlobalSignal<Thread> = Signal::global(Thread::default);
 
+/// 0.8.2: the composer's unpublished post (the picked files wait in `js/posts.js`).
+#[derive(Clone, Default, PartialEq)]
+struct Draft {
+    caption: String,
+    previews: Vec<Preview>,
+}
+
+static DRAFT: GlobalSignal<Draft> = Signal::global(Draft::default);
+
 /// Signed out.
 pub fn reset() {
     STORE.write().clear();
     *FEED.write() = Feed::default();
     *THREAD.write() = Thread::default();
+    *DRAFT.write() = Draft::default();
+    clear_pending();
 }
 
 /// Keeps a post (opening it), returns its id.
@@ -150,7 +164,11 @@ pub fn reopen(ctx: Ctx) {
 
 // ---- events (main.rs) ----
 
-pub fn on_post(ctx: Ctx, post: Post) {
+pub fn on_post(ctx: Ctx, mut post: Post) {
+    // A changed post (edited, pinned) carries its sender's `liked`: keep this user's.
+    if let Some(known) = STORE.peek().get(&post.id) {
+        post.liked = known.post.liked;
+    }
     let id = keep(ctx, post);
     let mut feed = FEED.write();
     if feed.loaded && !feed.ids.contains(&id) {
@@ -164,39 +182,29 @@ pub fn on_gone(id: i64) {
     FEED.write().ids.retain(|&i| i != id);
 }
 
+// 0.8.2: the author hears of likes and comments through notifications (`notices.rs`).
 pub fn on_liked(ctx: Ctx, id: i64, likes: i64, user: User, liked: bool) {
-    let me = ctx.my_id();
-    let mut author = 0;
     if let Some(entry) = STORE.write().get_mut(&id) {
         entry.post.likes = likes;
-        if user.id == me {
+        if user.id == ctx.my_id() {
             entry.post.liked = liked;
         }
-        author = entry.post.author.id;
-    }
-    if liked && author == me && user.id != me {
-        ctx.notify(format!("{} a aimé votre publication.", user.display_name));
     }
 }
 
 pub fn on_commented(ctx: Ctx, comment: PostComment, comments: i64) {
-    let me = ctx.my_id();
     let post_id = comment.post_id;
     let mut author = 0;
     if let Some(entry) = STORE.write().get_mut(&post_id) {
         entry.post.comments = comments;
         author = entry.post.author.id;
     }
-    let from = comment.author.clone();
     if THREAD.peek().post_id == post_id && THREAD.peek().loaded && author != 0 {
         let mut thread = THREAD.write();
         if !thread.comments.iter().any(|(c, _)| c.id == comment.id) {
             let text = e2ee::open_comment(ctx, author, &comment);
             thread.comments.push((comment, text));
         }
-    }
-    if author == me && from.id != me {
-        ctx.notify(format!("{} a commenté votre publication.", from.display_name));
     }
 }
 
@@ -248,6 +256,47 @@ async fn toggle_like(ctx: Ctx, id: i64) {
     }
 }
 
+/// 0.8.2: pins the post on the user's profile (the one pinned before is unpinned), or unpins it.
+async fn set_pinned(ctx: Ctx, id: i64, pinned: bool) {
+    match api::put::<_, Post>(&ctx.token(), &format!("/api/posts/{id}/pin"), &proto::PinPost { pinned }).await {
+        Ok(_) => {
+            let me = ctx.my_id();
+            for entry in STORE.write().values_mut().filter(|e| e.post.author.id == me) {
+                entry.post.pinned = pinned && entry.post.id == id;
+            }
+            ctx.notify(if pinned { "Publication épinglée sur votre profil." } else { "Publication désépinglée." });
+        }
+        Err(f) => ctx.notify(f.message),
+    }
+}
+
+/// 0.8.2: fetches a post shared in a conversation (none: gone, or not a friend of its author).
+pub async fn fetch(ctx: Ctx, id: i64) -> Option<i64> {
+    if STORE.peek().contains_key(&id) {
+        return Some(id);
+    }
+    match api::get::<Post>(&ctx.token(), &format!("/api/posts/{id}")).await {
+        Ok(post) => Some(keep(ctx, post)),
+        Err(_) => None,
+    }
+}
+
+/// Who "@username" in a comment can name: the user's friends and the post's author.
+fn mention_ids(ctx: Ctx, owner: &User, text: &str) -> Vec<i64> {
+    if !text.contains('@') {
+        return vec![];
+    }
+    let mut people: Vec<(String, i64)> = ctx.friends.peek().iter().map(|f| (f.user.username.clone(), f.user.id)).collect();
+    people.push((owner.username.clone(), owner.id));
+    let me = ctx.my_id();
+    let mut ids: Vec<i64> =
+        crate::chat::mention_runs(text, &people).into_iter().filter_map(|(_, user)| user).filter(|&u| u != me).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.truncate(limits::POST_COMMENT_MENTIONS);
+    ids
+}
+
 async fn delete_post(ctx: Ctx, id: i64) {
     match api::delete(&ctx.token(), &format!("/api/posts/{id}")).await {
         Ok(()) => {
@@ -261,7 +310,7 @@ async fn delete_post(ctx: Ctx, id: i64) {
 // ---- time ----
 
 /// "à l'instant", "il y a 5 min", "il y a 3 h", "hier", then the date.
-fn ago(ms: i64) -> String {
+pub fn ago(ms: i64) -> String {
     let now = js_sys::Date::now() as i64;
     let minutes = (now - ms).max(0) / 60_000;
     match minutes {
@@ -344,6 +393,10 @@ pub fn PostCard(id: i64, #[props(default)] detail: bool) -> Element {
     let mut heart = use_signal(|| 0u32);
     let mut drag = use_signal(|| None::<f64>);
     let mut expanded = use_signal(|| false);
+    // 0.8.2: the caption being edited, and the share sheet.
+    let mut editing = use_signal(|| None::<String>);
+    let mut saving = use_signal(|| false);
+    let mut sharing = use_signal(|| false);
     let Some(entry) = STORE.read().get(&id).cloned() else { return rsx! {} };
     let me = ctx.my_id();
     let post = entry.post.clone();
@@ -386,6 +439,43 @@ pub fn PostCard(id: i64, #[props(default)] detail: bool) -> Element {
             last_tap.set(now);
         }
     };
+    let pinned = post.pinned;
+    let edited = post.edited_at.is_some();
+    let can_edit = entry.view.is_some();
+    let save_caption = {
+        let items = items.clone();
+        move |_| {
+            let Some(text) = editing.peek().clone() else { return };
+            if *saving.peek() {
+                return;
+            }
+            let text = text.trim().to_string();
+            if text.chars().count() > limits::POST_CAPTION_CHARS {
+                ctx.notify(format!("{} caractères au plus.", limits::POST_CAPTION_CHARS));
+                return;
+            }
+            if text.is_empty() && items.is_empty() {
+                ctx.notify("Une publication sans photo a besoin d'un texte.");
+                return;
+            }
+            saving.set(true);
+            let items = items.clone();
+            spawn(async move {
+                match e2ee::edit_post(ctx, id, text, items).await {
+                    Ok((post, view)) => {
+                        if let Some(entry) = STORE.write().get_mut(&id) {
+                            entry.post.sealed = post.sealed;
+                            entry.post.edited_at = post.edited_at;
+                            entry.view = Some(view);
+                        }
+                        editing.set(None);
+                    }
+                    Err(e) => ctx.notify(e),
+                }
+                saving.set(false);
+            });
+        }
+    };
     let show_likers = move |_| {
         if likers.peek().is_some() {
             likers.set(None);
@@ -405,8 +495,14 @@ pub fn PostCard(id: i64, #[props(default)] detail: bool) -> Element {
                     UserAvatar { user: author.clone(), small: true }
                     div { class: "post-who-text",
                         Name { user: author.clone() }
-                        span { class: "hint", "{ago(post.created_at)}" }
+                        span { class: "hint",
+                            "{ago(post.created_at)}"
+                            if edited { " · modifiée" }
+                        }
                     }
+                }
+                if pinned {
+                    span { class: "post-pinned", title: "Épinglée sur le profil", Icon { name: "pin" } }
                 }
                 if mine {
                     div { class: "post-menu-wrap",
@@ -415,6 +511,26 @@ pub fn PostCard(id: i64, #[props(default)] detail: bool) -> Element {
                         }
                         if menu() {
                             div { class: "post-menu",
+                                if can_edit && !confirm() {
+                                    button {
+                                        onclick: {
+                                            let caption = caption.clone();
+                                            move |_| {
+                                                menu.set(false);
+                                                editing.set(Some(caption.clone()));
+                                            }
+                                        },
+                                        Icon { name: "edit" } "Modifier la légende"
+                                    }
+                                    button {
+                                        onclick: move |_| {
+                                            menu.set(false);
+                                            spawn(set_pinned(ctx, id, !pinned));
+                                        },
+                                        Icon { name: "pin" }
+                                        if pinned { "Retirer du profil" } else { "Épingler sur le profil" }
+                                    }
+                                }
                                 if confirm() {
                                     button { class: "danger",
                                         onclick: move |_| {
@@ -454,7 +570,7 @@ pub fn PostCard(id: i64, #[props(default)] detail: bool) -> Element {
                         }
                     },
                     onpointercancel: move |_| drag.set(None),
-                    PostMedia { key: "{id}-{current}", item: items[current].clone(), dom_id: format!("post-video-{id}") }
+                    PostMedia { key: "{id}-{current}", item: items[current].clone(), dom_id: format!("post-video-{id}"), autoplay: !detail }
                     if heart() > 0 {
                         span { key: "{heart}", class: "post-heart-burst", Icon { name: "heart" } }
                     }
@@ -492,6 +608,11 @@ pub fn PostCard(id: i64, #[props(default)] detail: bool) -> Element {
                     onclick: move |_| ctx.open_overlay(Overlay::Post { post_id: id }),
                     Icon { name: "note" }
                 }
+                if entry.view.is_some() {
+                    button { class: "icon", title: "Envoyer dans une discussion", onclick: move |_| sharing.set(true),
+                        Icon { name: "send" }
+                    }
+                }
                 if !likes_label.is_empty() {
                     button { class: "link post-likes", onclick: show_likers, "{likes_label}" }
                 }
@@ -507,7 +628,20 @@ pub fn PostCard(id: i64, #[props(default)] detail: bool) -> Element {
                     }
                 }
             }
-            if !caption.is_empty() {
+            if let Some(text) = editing() {
+                div { class: "post-edit",
+                    textarea { class: "post-caption-input", rows: "4", value: "{text}", disabled: saving(),
+                        maxlength: "{limits::POST_CAPTION_CHARS}",
+                        oninput: move |e| editing.set(Some(e.value())),
+                    }
+                    div { class: "post-edit-actions",
+                        button { class: "ghost", disabled: saving(), onclick: move |_| editing.set(None), "Annuler" }
+                        button { class: "primary", disabled: saving(), onclick: save_caption,
+                            if saving() { "Enregistrement…" } else { "Enregistrer" }
+                        }
+                    }
+                }
+            } else if !caption.is_empty() {
                 p { class: if entry.view.is_some() && count == 0 { "post-caption big" } else { "post-caption" },
                     b { class: "post-caption-name", "{author.display_name}" }
                     " {shown_caption}"
@@ -521,13 +655,132 @@ pub fn PostCard(id: i64, #[props(default)] detail: bool) -> Element {
                     "{comments_label}"
                 }
             }
+            if sharing() {
+                ShareSheet { post_id: id, author: author.clone(), on_close: move |_| sharing.set(false) }
+            }
         }
+    }
+}
+
+/// 0.8.2: sends a post into one of the user's conversations, with an optional word. Only
+/// the author's friends can open it there.
+#[component]
+fn ShareSheet(post_id: i64, author: User, on_close: EventHandler<()>) -> Element {
+    let ctx = use_context::<Ctx>();
+    let me = ctx.my_id();
+    let mut query = use_signal(String::new);
+    let mut note = use_signal(String::new);
+    let mut busy = use_signal(|| None::<i64>);
+    let needle = query().trim().to_lowercase();
+    let conversations: Vec<(i64, String, Option<User>)> = ctx
+        .conversations
+        .read()
+        .iter()
+        .filter(|c| !c.locked)
+        .map(|c| (c.id, crate::screens::title(c, me), crate::screens::peer(c, me)))
+        .filter(|(_, title, _)| needle.is_empty() || title.to_lowercase().contains(&needle))
+        .collect();
+    let send_to = use_callback(move |conversation: i64| {
+        if busy.peek().is_some() {
+            return;
+        }
+        busy.set(Some(conversation));
+        let author = author.clone();
+        let text = note.peek().clone();
+        spawn(async move {
+            match e2ee::share_post(ctx, conversation, post_id, &author, text).await {
+                Ok(()) => {
+                    ctx.notify("Publication envoyée.");
+                    on_close.call(());
+                }
+                Err(e) => {
+                    busy.set(None);
+                    ctx.notify(e);
+                }
+            }
+        });
+    });
+    rsx! {
+        div { class: "backdrop", onclick: move |_| on_close.call(()),
+            div { class: "sheet share-sheet", onclick: move |e| e.stop_propagation(),
+                h3 { class: "am-title", "Envoyer dans une discussion" }
+                input { class: "field", r#type: "search", placeholder: "Rechercher", autocomplete: "off",
+                    value: "{query}", oninput: move |e| query.set(e.value()) }
+                div { class: "am-list",
+                    if conversations.is_empty() {
+                        div { class: "am-note", "Aucune discussion." }
+                    }
+                    for (cid, title, peer) in conversations {
+                        button { key: "{cid}", class: "row am-row", disabled: busy().is_some(),
+                            onclick: move |_| send_to.call(cid),
+                            if let Some(user) = peer {
+                                UserAvatar { user, small: true }
+                            } else {
+                                ui::Avatar { name: title.clone() }
+                            }
+                            div { class: "main", div { class: "title", "{title}" } }
+                            span { class: "am-check",
+                                if busy() == Some(cid) { span { class: "spinner" } } else { Icon { name: "send" } }
+                            }
+                        }
+                    }
+                }
+                input { class: "field", r#type: "text", placeholder: "Ajouter un message (facultatif)",
+                    maxlength: "500", value: "{note}", oninput: move |e| note.set(e.value()) }
+                p { class: "hint", "Seuls les amis de son auteur pourront la voir." }
+            }
+        }
+    }
+}
+
+/// 0.8.2: a post shared in a conversation, inside its bubble.
+#[component]
+pub fn SharedPostCard(post_id: i64) -> Element {
+    let ctx = use_context::<Ctx>();
+    let mut state = use_signal(|| if STORE.peek().contains_key(&post_id) { Some(true) } else { None });
+    use_hook(move || {
+        if state.peek().is_none() {
+            spawn(async move {
+                state.set(Some(fetch(ctx, post_id).await.is_some()));
+            });
+        }
+    });
+    let entry = STORE.read().get(&post_id).cloned();
+    match (state(), entry) {
+        (None, _) => rsx! { div { class: "shared-post loading", span { class: "spinner" } } },
+        (Some(_), Some(entry)) => {
+            let first = entry.view.as_ref().and_then(|v| v.items.first().cloned());
+            let still = first.as_ref().map(|i| {
+                let id = if i.video { i.poster.clone().unwrap_or_default() } else { i.media.clone() };
+                if id.is_empty() { String::new() } else { api::media_url(&id) }
+            });
+            let caption: String = entry.view.as_ref().map(|v| v.caption.chars().take(140).collect()).unwrap_or_default();
+            rsx! {
+                button { class: "shared-post", onclick: move |_| ctx.open_overlay(Overlay::Post { post_id }),
+                    div { class: "shared-post-head",
+                        UserAvatar { user: entry.post.author.clone(), small: true }
+                        Name { user: entry.post.author.clone() }
+                    }
+                    if let Some(url) = still.filter(|u| !u.is_empty()) {
+                        img { class: "shared-post-media", src: "{url}", alt: "", draggable: "false" }
+                    }
+                    if entry.view.is_none() {
+                        p { class: "hint", Icon { name: "lock" } " Publication chiffrée" }
+                    } else if !caption.is_empty() {
+                        p { class: "shared-post-caption", "{caption}" }
+                    }
+                }
+            }
+        }
+        (Some(_), None) => rsx! {
+            div { class: "shared-post gone", Icon { name: "lock" } span { "Publication non disponible" } }
+        },
     }
 }
 
 /// One photo or video of a post. Videos load (decrypt) only when shown.
 #[component]
-fn PostMedia(item: PostItem, dom_id: String) -> Element {
+fn PostMedia(item: PostItem, dom_id: String, #[props(default)] autoplay: bool) -> Element {
     let url = api::media_url(&item.media);
     let poster = item.poster.as_deref().map(api::media_url).filter(|u| !u.is_empty());
     if url.is_empty() {
@@ -543,7 +796,13 @@ fn PostMedia(item: PostItem, dom_id: String) -> Element {
     if item.video {
         rsx! {
             video { id: "{dom_id}", class: "post-video", src: "{url}", poster, controls: true, playsinline: true,
-                preload: "metadata", onclick: move |e| e.stop_propagation() }
+                preload: "metadata", muted: autoplay, onclick: move |e| e.stop_propagation(),
+                // 0.8.2: feed videos play muted while on screen.
+                onmounted: {
+                    let dom_id = dom_id.clone();
+                    move |_| if autoplay { self::autoplay(&dom_id) }
+                },
+            }
         }
     } else {
         rsx! { img { class: "post-photo", src: "{url}", alt: "", draggable: "false" } }
@@ -570,7 +829,10 @@ async fn load_comments(ctx: Ctx, post_id: i64) {
         }
         Err(f) => {
             THREAD.write().loaded = true;
-            ctx.notify(f.message);
+            // A post that is gone says so itself.
+            if f.status != 404 {
+                ctx.notify(f.message);
+            }
         }
     }
 }
@@ -581,28 +843,40 @@ pub fn PostDetail(post_id: i64) -> Element {
     let ctx = use_context::<Ctx>();
     let mut draft = use_signal(String::new);
     let mut sending = use_signal(|| false);
+    // 0.8.2: the comment being answered (id, author).
+    let mut replying = use_signal(|| None::<(i64, User)>);
     use_hook(move || {
-        spawn(load_comments(ctx, post_id));
+        spawn(async move {
+            // Opened from a notification or a shared post: it may not be loaded yet.
+            fetch(ctx, post_id).await;
+            load_comments(ctx, post_id).await;
+        });
     });
     use_drop(move || {
         if THREAD.peek().post_id == post_id {
             *THREAD.write() = Thread::default();
         }
     });
-    let known = STORE.read().get(&post_id).map(|e| e.post.author.id);
+    let known = STORE.read().get(&post_id).map(|e| e.post.author.clone());
     let thread = THREAD.read().clone();
     let me = ctx.my_id();
-    let Some(owner) = known else {
+    let Some(owner_user) = known else {
         return rsx! {
             div { class: "post-detail",
                 header {
                     button { class: "icon", title: "Fermer", onclick: move |_| ctx.close_overlay(), Icon { name: "back" } }
                     h2 { "Publication" }
                 }
-                div { class: "empty", "Cette publication n'est plus disponible." }
+                if thread.loaded {
+                    div { class: "empty", "Cette publication n'est plus disponible." }
+                } else {
+                    div { class: "hint", "Chargement…" }
+                }
             }
         };
     };
+    let owner = owner_user.id;
+    let reply_label = replying().map(|(_, user)| user.display_name);
     let mut send = move |_| {
         let body = draft.peek().trim().to_string();
         if body.is_empty() || *sending.peek() {
@@ -613,10 +887,13 @@ pub fn PostDetail(post_id: i64) -> Element {
             return;
         }
         sending.set(true);
+        let reply_to = replying.peek().as_ref().map(|(id, _)| *id);
+        let mentions = mention_ids(ctx, &owner_user, &body);
         spawn(async move {
-            match e2ee::post_comment(ctx, post_id, owner, body.clone()).await {
+            match e2ee::post_comment(ctx, post_id, owner, body.clone(), reply_to, mentions).await {
                 Ok(comment) => {
                     draft.set(String::new());
+                    replying.set(None);
                     let mut thread = THREAD.write();
                     if thread.post_id == post_id && !thread.comments.iter().any(|(c, _)| c.id == comment.id) {
                         thread.comments.push((comment, Some(body)));
@@ -643,13 +920,34 @@ pub fn PostDetail(post_id: i64) -> Element {
                         div { class: "hint", "Chargement…" }
                     }
                     for (comment, text) in thread.comments.iter().cloned() {
-                        CommentRow { key: "{comment.id}", comment: comment.clone(), text, can_delete: comment.author.id == me || owner == me }
+                        CommentRow {
+                            key: "{comment.id}",
+                            answers: comment.reply_to.and_then(|r| thread.comments.iter().find(|(c, _)| c.id == r)).map(|(c, _)| c.author.display_name.clone()),
+                            comment: comment.clone(),
+                            text,
+                            can_delete: comment.author.id == me || owner == me,
+                            on_reply: move |(id, user): (i64, User)| {
+                                // "@username " to start with, so they are notified by name too.
+                                let tag = format!("@{} ", user.username);
+                                if user.id != me && !draft.peek().contains(&tag) {
+                                    draft.set(format!("{tag}{}", draft.peek()));
+                                }
+                                replying.set(Some((id, user)));
+                                crate::js::focus_input("post-comment-input");
+                            },
+                        }
                     }
+                }
+            }
+            if let Some(name) = reply_label {
+                div { class: "post-replying",
+                    span { "Réponse à " b { "{name}" } }
+                    button { class: "icon", title: "Annuler la réponse", onclick: move |_| replying.set(None), Icon { name: "hangup" } }
                 }
             }
             form { class: "post-comment-form",
                 onsubmit: move |e| { e.prevent_default(); send(()); },
-                input { r#type: "text", placeholder: "Ajouter un commentaire…", value: "{draft}",
+                input { id: "post-comment-input", r#type: "text", placeholder: "Ajouter un commentaire… (@ pour mentionner)", value: "{draft}",
                     maxlength: "{limits::POST_COMMENT_CHARS}",
                     oninput: move |e| draft.set(e.value()),
                 }
@@ -662,14 +960,22 @@ pub fn PostDetail(post_id: i64) -> Element {
 }
 
 #[component]
-fn CommentRow(comment: PostComment, text: Option<String>, can_delete: bool) -> Element {
+fn CommentRow(
+    comment: PostComment,
+    text: Option<String>,
+    can_delete: bool,
+    /// 0.8.2: who the comment answers (when that comment is still listed).
+    answers: Option<String>,
+    on_reply: EventHandler<(i64, User)>,
+) -> Element {
     let ctx = use_context::<Ctx>();
     let mut confirm = use_signal(|| false);
     let author = comment.author.clone();
     let author_id = author.id;
     let (post_id, id) = (comment.post_id, comment.id);
+    let reply_to_author = author.clone();
     rsx! {
-        div { class: "post-comment",
+        div { class: if comment.reply_to.is_some() { "post-comment reply" } else { "post-comment" },
             button { class: "post-comment-avatar", onclick: move |_| ctx.open(Screen::Profile(author_id)),
                 UserAvatar { user: author.clone(), small: true }
             }
@@ -678,9 +984,15 @@ fn CommentRow(comment: PostComment, text: Option<String>, can_delete: bool) -> E
                     Name { user: author.clone() }
                     span { class: "hint", "{ago(comment.created_at)}" }
                 }
+                if let Some(name) = answers {
+                    div { class: "post-comment-answers", Icon { name: "reply" } " {name}" }
+                }
                 match text {
                     Some(text) => rsx! { p { "{text}" } },
                     None => rsx! { p { class: "hint", Icon { name: "lock" } " Commentaire chiffré" } },
+                }
+                button { class: "link post-comment-reply", onclick: move |_| on_reply.call((id, reply_to_author.clone())),
+                    "Répondre"
                 }
             }
             if can_delete {
@@ -707,7 +1019,7 @@ fn CommentRow(comment: PostComment, text: Option<String>, can_delete: bool) -> E
 
 // ---- composer ----
 
-#[derive(Clone, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 struct Preview {
     url: String,
     video: bool,
@@ -724,10 +1036,26 @@ struct Picked {
 #[component]
 pub fn PostComposer() -> Element {
     let ctx = use_context::<Ctx>();
-    let mut previews = use_signal(Vec::<Preview>::new);
-    let mut caption = use_signal(String::new);
+    // 0.8.2: a draft left earlier comes back; closing keeps it until published or discarded.
+    let mut previews = use_signal(|| DRAFT.peek().previews.clone());
+    let mut caption = use_signal(|| DRAFT.peek().caption.clone());
     let mut progress = use_signal(|| None::<f64>);
-    use_drop(clear_pending);
+    let mut published = use_signal(|| false);
+    use_drop(move || {
+        if *published.peek() {
+            return;
+        }
+        let draft = Draft { caption: caption.peek().clone(), previews: previews.peek().clone() };
+        let kept = !draft.caption.trim().is_empty() || !draft.previews.is_empty();
+        *DRAFT.write() = if kept { draft } else { Draft::default() };
+    });
+    let has_draft = !previews().is_empty() || !caption().trim().is_empty();
+    let discard = move |_| {
+        clear_pending();
+        previews.set(vec![]);
+        caption.set(String::new());
+        *DRAFT.write() = Draft::default();
+    };
     let busy = progress().is_some();
     let pct = (progress().unwrap_or(0.0) * 100.0).round().clamp(0.0, 100.0);
     let chars = caption().chars().count();
@@ -787,6 +1115,8 @@ pub fn PostComposer() -> Element {
                     }
                     drop(feed);
                     clear_pending();
+                    published.set(true);
+                    *DRAFT.write() = Draft::default();
                     ctx.notify("Publication partagée avec vos amis.");
                     ctx.close_overlay();
                 }
@@ -845,6 +1175,12 @@ pub fn PostComposer() -> Element {
                     "{chars}/{limits::POST_CAPTION_CHARS}"
                 }
                 p { class: "hint", Icon { name: "lock" } " Visible par vous et vos amis, chiffrée de bout en bout." }
+                if has_draft && !busy {
+                    p { class: "hint post-draft-note",
+                        "Fermer garde ce brouillon. "
+                        button { class: "link danger", onclick: discard, "Abandonner le brouillon" }
+                    }
+                }
             }
             input { id: FILE_ID, class: "hidden", r#type: "file", accept: "image/*,video/*", multiple: true,
                 onchange: picked }
@@ -871,6 +1207,10 @@ pub fn ProfilePosts(user_id: i64) -> Element {
             };
             match api::get::<PostPage>(&ctx.token(), &path).await {
                 Ok(page) => {
+                    // 0.8.2: the pinned post may be older than this page: kept to show first.
+                    if let Some(pinned) = page.pinned {
+                        keep(ctx, pinned);
+                    }
                     let new: Vec<i64> = page.posts.into_iter().map(|p| keep(ctx, p)).collect();
                     if before.is_none() {
                         ids.set(new);
@@ -893,7 +1233,14 @@ pub fn ProfilePosts(user_id: i64) -> Element {
     let mut fresh: Vec<Entry> =
         store.values().filter(|e| loaded() && e.post.author.id == user_id && e.post.id > newest).cloned().collect();
     fresh.sort_unstable_by(|a, b| b.post.id.cmp(&a.post.id));
-    let shown: Vec<Entry> = fresh.into_iter().chain(ids().iter().filter_map(|id| store.get(id).cloned())).collect();
+    let pinned: Option<Entry> = store.values().find(|e| loaded() && e.post.author.id == user_id && e.post.pinned).cloned();
+    let mut seen = std::collections::HashSet::new();
+    let shown: Vec<Entry> = pinned
+        .into_iter()
+        .chain(fresh)
+        .chain(ids().iter().filter_map(|id| store.get(id).cloned()))
+        .filter(|e| seen.insert(e.post.id))
+        .collect();
     drop(store);
     rsx! {
         section { class: "profile-posts",
@@ -942,6 +1289,9 @@ fn PostTile(entry: Entry) -> Element {
             }
             if many {
                 span { class: "post-tile-many", Icon { name: "grid" } }
+            }
+            if entry.post.pinned {
+                span { class: "post-tile-pin", title: "Épinglée", Icon { name: "pin" } }
             }
         }
     }

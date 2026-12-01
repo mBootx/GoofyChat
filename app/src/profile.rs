@@ -59,7 +59,7 @@ extern "C" {
 }
 
 const AVATAR_TYPES: &str = "image/jpeg,image/png,image/webp,image/gif";
-const BANNER_TYPES: &str = "image/jpeg,image/png,image/webp";
+const BANNER_TYPES: &str = "image/jpeg,image/png,image/webp,image/gif";
 
 // ---------------------------------------------------------------------------------------
 // Data
@@ -70,6 +70,9 @@ fn use_profile(user_id: i64) -> (Signal<Option<UserProfile>>, Signal<bool>) {
     let ctx = use_context::<Ctx>();
     let mut data = use_signal(|| None::<UserProfile>);
     let mut missing = use_signal(|| false);
+    // 0.8.4: only the newest fetch lands. An older one answering last used to put a stale
+    // profile on screen (the editor showed the new look, the profile page the old one).
+    let latest = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(0u32)));
     use_effect(move || {
         let _ = ctx.friends.read();
         let _ = ctx.requests.read();
@@ -77,8 +80,15 @@ fn use_profile(user_id: i64) -> (Signal<Option<UserProfile>>, Signal<bool>) {
         let _ = ctx.session.read();
         // Keys for a sealed profile may arrive later.
         let _ = crate::e2ee::profiles_changed();
+        let turn = latest.get().wrapping_add(1);
+        latest.set(turn);
+        let latest = latest.clone();
         spawn(async move {
-            match api::get::<UserProfile>(&ctx.token(), &format!("/api/users/{user_id}")).await {
+            let result = api::get::<UserProfile>(&ctx.token(), &format!("/api/users/{user_id}")).await;
+            if latest.get() != turn {
+                return;
+            }
+            match result {
                 Ok(mut profile) => {
                     crate::e2ee::dress_profile(ctx, &mut profile);
                     missing.set(false);
@@ -409,7 +419,8 @@ fn ProfileCard(profile: UserProfile, #[props(default)] pane: bool) -> Element {
     let c = &profile.custom;
     let card_style_id = if c.card_style.is_empty() { "default" } else { c.card_style.as_str() };
     let banner_fx_id = if c.banner_effect.is_empty() { "none" } else { c.banner_effect.as_str() };
-    let mut card_cls = format!("profile-card card-style-{card_style_id}");
+    // fx-live: frame and name effects play here (lists show them still, profile.css).
+    let mut card_cls = format!("profile-card fx-live card-style-{card_style_id}");
     if pane {
         card_cls.push_str(" pane");
     }
@@ -722,7 +733,8 @@ pub fn ProfileScreen(user_id: i64) -> Element {
     // Shown at once from what the app knows (friends, conversations, self).
     let known = data.read().clone().or_else(|| {
         if user_id == ctx.my_id() {
-            return ctx.session.peek().as_ref().map(|s| placeholder(s.user.clone(), Relation::Me));
+            // Dressed: the frame, fonts and colours live in the sealed profile.
+            return ctx.session.peek().as_ref().map(|s| placeholder(crate::e2ee::dress(&s.user), Relation::Me));
         }
         if let Some(friend) = ctx.friend(user_id) {
             return Some(placeholder(friend.user, Relation::Friend));
@@ -824,7 +836,10 @@ pub fn MyProfile() -> Element {
     let me = ctx.my_id();
     let (data, _) = use_profile(me);
     let requests = ctx.requests.read().incoming.len();
-    let known = data.read().clone().or_else(|| ctx.session.read().as_ref().map(|s| placeholder(s.user.clone(), Relation::Me)));
+    let known = data
+        .read()
+        .clone()
+        .or_else(|| ctx.session.read().as_ref().map(|s| placeholder(crate::e2ee::dress(&s.user), Relation::Me)));
     rsx! {
         div { class: "screen my-profile",
             header {

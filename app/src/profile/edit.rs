@@ -200,9 +200,9 @@ fn font_name(id: &str) -> &'static str {
 
 fn pick_image(ctx: Ctx, d: Draft, kind: &'static str) {
     let (input, max, types, error) = if kind == "avatar" {
-        ("avatar-file", limits::AVATAR_BYTES, AVATAR_TYPES, "Choisissez une image JPEG, PNG, WebP ou GIF de 8 Mo au plus.")
+        ("avatar-file", limits::AVATAR_BYTES, AVATAR_TYPES, "Choisissez une image JPEG, PNG, WebP ou GIF de 100 Mo au plus.")
     } else {
-        ("banner-file", limits::BANNER_BYTES, BANNER_TYPES, "Choisissez une bannière JPEG, PNG ou WebP de 8 Mo au plus.")
+        ("banner-file", limits::BANNER_BYTES, BANNER_TYPES, "Choisissez une bannière JPEG, PNG, WebP ou GIF de 100 Mo au plus.")
     };
     put(d.uploading, Some(kind));
     spawn_forever(async move {
@@ -288,7 +288,7 @@ fn upload_anthem(ctx: Ctx, d: Draft) {
 /// Checks a picked font and uploads it encrypted (it belongs to the sealed profile).
 async fn encrypted_font(ctx: Ctx, file: &web_sys::File) -> Result<String, String> {
     if file.size() > limits::FONT_BYTES as f64 {
-        return Err("Police trop volumineuse (5 Mo max).".into());
+        return Err("Police trop volumineuse (100 Mo max).".into());
     }
     let bytes = crate::local_store::read_file_bytes(file).await?;
     let mime = fonts::detect_font_mime(&bytes)
@@ -300,7 +300,7 @@ async fn encrypted_font(ctx: Ctx, file: &web_sys::File) -> Result<String, String
 /// Checks a picked MP3 and uploads it encrypted.
 async fn encrypted_anthem(ctx: Ctx, file: &web_sys::File) -> Result<String, String> {
     if file.size() > limits::ANTHEM_BYTES as f64 {
-        return Err("Fichier audio trop volumineux (10 Mo max).".into());
+        return Err("Fichier audio trop volumineux (100 Mo max).".into());
     }
     let bytes = crate::local_store::read_file_bytes(file).await?;
     let mp3 = bytes.starts_with(b"ID3") || (bytes.len() > 1 && bytes[0] == 0xff && bytes[1] & 0xe0 == 0xe0);
@@ -485,6 +485,49 @@ fn summary(category: Category, d: &Draft) -> String {
 // ---------------------------------------------------------------------------------------
 // Screen
 
+/// Fills the draft from the saved profile: the sealed one when there is one (opened from
+/// what the server sends, not from the cache), else the old plaintext fields. Returns the
+/// sealed blob and its version, which the save checks and builds on.
+async fn load_draft(ctx: Ctx, d: Draft) -> Result<(Option<String>, u64), String> {
+    let me = ctx.my_id();
+    let mut profile = api::get::<UserProfile>(&ctx.token(), &format!("/api/users/{me}")).await.map_err(|e| {
+        if e.status == 401 {
+            ctx.fail(e.clone());
+        }
+        e.message
+    })?;
+    let blob = profile.sealed.clone();
+    let sealed = crate::e2ee::open_own(ctx, blob.as_deref())?;
+    // Also refreshes the cache that names, avatars and the profile page read.
+    crate::e2ee::dress_profile(ctx, &mut profile);
+    put(d.joined, profile.joined_at);
+    let rev = match sealed {
+        Some(s) => {
+            put(d.bio, s.bio);
+            put(d.saved_banner, s.banner);
+            put(d.custom, s.custom);
+            put(d.name_font, s.name_font);
+            put(d.name_color, s.name_color);
+            put(d.name_font_media, s.name_font_media);
+            put(d.card_font, s.profile_font);
+            put(d.card_font_media, s.profile_font_media);
+            s.rev
+        }
+        None => {
+            put(d.bio, profile.bio);
+            put(d.saved_banner, profile.banner);
+            put(d.custom, profile.custom);
+            put(d.name_font, profile.user.name_font);
+            put(d.name_color, profile.user.name_color);
+            put(d.name_font_media, profile.user.name_font_media);
+            put(d.card_font, profile.user.profile_font);
+            put(d.card_font_media, profile.user.profile_font_media);
+            0
+        }
+    };
+    Ok((blob, rev))
+}
+
 /// Edit own profile (`Screen::EditProfile`).
 #[component]
 pub fn EditProfile() -> Element {
@@ -522,30 +565,21 @@ pub fn EditProfile() -> Element {
         *OPEN.write() = None;
     });
 
-    let me = user.id;
+    // 0.8.4: nothing can be edited or saved before the saved profile is in the draft.
+    // Saving earlier wrote an empty look over the real one (slow network, or a device that
+    // could not open the sealed profile yet), and a late load wiped edits already made.
+    let mut load = use_signal(|| None::<Result<(), String>>);
+    // The sealed profile the draft started from (blob as the server sent it, and version).
+    let base = use_signal(|| (None::<String>, 0u64));
     use_hook(move || {
-        spawn(async move {
-            match api::get::<UserProfile>(&ctx.token(), &format!("/api/users/{me}")).await {
-                Ok(mut profile) => {
-                    crate::e2ee::dress_profile(ctx, &mut profile);
-                    let mut d = draft;
-                    d.bio.set(profile.bio);
-                    d.saved_banner.set(profile.banner);
-                    d.joined.set(profile.joined_at);
-                    d.custom.set(profile.custom);
-                    // The stored session may predate the sealed profile.
-                    d.name_font.set(profile.user.name_font);
-                    d.name_color.set(profile.user.name_color);
-                    d.name_font_media.set(profile.user.name_font_media);
-                    d.card_font.set(profile.user.profile_font);
-                    d.card_font_media.set(profile.user.profile_font_media);
-                }
-                Err(e) => ctx.fail(e),
-            }
+        spawn_forever(async move {
+            let result = load_draft(ctx, draft).await.map(|b| put(base, b));
+            put(load, Some(result));
         });
     });
 
     let d = draft;
+    let loaded = matches!(*load.read(), Some(Ok(())));
     let open = *OPEN.read();
     let picker = *PICKER.read();
     let c = d.custom.cloned();
@@ -553,7 +587,7 @@ pub fn EditProfile() -> Element {
     let bio = d.bio.cloned();
     let bio_ok = bio.trim().chars().count() <= limits::BIO_CHARS && bio.trim().lines().count() <= limits::BIO_LINES;
     let name_ok = (1..=40).contains(&name.trim().chars().count());
-    let can_save = !saving() && d.uploading.read().is_none() && bio_ok && name_ok;
+    let can_save = loaded && !saving() && d.uploading.read().is_none() && bio_ok && name_ok;
 
     let preview_user = User {
         display_name: if name.trim().is_empty() { user.display_name.clone() } else { name.trim().to_string() },
@@ -584,7 +618,7 @@ pub fn EditProfile() -> Element {
     };
 
     let save = move |_| {
-        if *saving.peek() || d.uploading.peek().is_some() {
+        if *saving.peek() || d.uploading.peek().is_some() || !matches!(*load.peek(), Some(Ok(()))) {
             return;
         }
         let mut custom = d.custom.cloned();
@@ -593,13 +627,20 @@ pub fn EditProfile() -> Element {
             return;
         }
         saving.set(true);
-        // Public: the display name and the photo. Everything else is sealed for friends.
-        let public = Profile {
-            display_name: d.name.cloned().trim().to_string(),
-            avatar_id: d.new_avatar.cloned(),
-            remove_avatar: d.drop_avatar.cloned() && d.new_avatar.peek().is_none(),
+        // Public: the display name and the photo, sent only when they changed (each save
+        // used to cost two requests of the same hourly allowance). Everything else is
+        // sealed for friends.
+        let name = d.name.cloned().trim().to_string();
+        let new_avatar = d.new_avatar.cloned();
+        let remove_avatar = d.drop_avatar.cloned() && new_avatar.is_none();
+        let saved_name = ctx.session.peek().as_ref().map(|s| s.user.display_name.clone()).unwrap_or_default();
+        let public = (name != saved_name || new_avatar.is_some() || remove_avatar).then(|| Profile {
+            display_name: name,
+            avatar_id: new_avatar,
+            remove_avatar,
             ..Default::default()
-        };
+        });
+        let (base_blob, base_rev) = base.cloned();
         let sealed = crate::e2ee::SealedProfile {
             bio: d.bio.cloned().trim().to_string(),
             banner: d.shown_banner(),
@@ -610,17 +651,33 @@ pub fn EditProfile() -> Element {
             profile_font_media: d.shown_card_font_media(),
             custom,
             files: vec![],
+            rev: base_rev,
         };
         spawn_forever(async move {
             let result = async {
-                let user = api::put::<_, User>(&ctx.token(), "/api/me", &public).await.map_err(|e| {
+                let fail = |e: api::Failure| {
                     if e.status == 401 {
                         ctx.fail(e.clone());
                     }
                     e.message
-                })?;
-                ctx.set_user(user);
-                crate::e2ee::save_profile(ctx, sealed).await
+                };
+                // Changed on another device since this editor opened: say so once instead
+                // of silently replacing it. Saving again keeps this draft.
+                let me = ctx.my_id();
+                let now = api::get::<UserProfile>(&ctx.token(), &format!("/api/users/{me}")).await.map_err(fail)?;
+                if now.sealed != base_blob {
+                    let rev = crate::e2ee::open_own(ctx, now.sealed.as_deref()).ok().flatten().map_or(0, |p| p.rev);
+                    put(base, (now.sealed, rev.max(base_rev)));
+                    return Err("Votre profil a changé sur un autre appareil depuis l'ouverture de l'éditeur. \
+                                Enregistrez encore pour le remplacer par celui-ci, ou revenez en arrière pour voir l'autre."
+                        .to_string());
+                }
+                crate::e2ee::save_profile(ctx, sealed).await?;
+                if let Some(public) = public {
+                    let user = api::put::<_, User>(&ctx.token(), "/api/me", &public).await.map_err(fail)?;
+                    ctx.set_user(user);
+                }
+                Ok(())
             }
             .await;
             match result {
@@ -643,9 +700,25 @@ pub fn EditProfile() -> Element {
         (true, true) => "edit-preview pinned",
         (true, false) => "edit-preview pinned collapsed",
     };
-    let page = match open {
-        None => rsx! { CategoryMenu {} },
-        Some(category) => {
+    let page = match (load.read().clone(), open) {
+        (None, _) => rsx! { div { class: "empty", "Chargement du profil…" } },
+        (Some(Err(e)), _) => rsx! {
+            div { class: "empty",
+                p { "{e}" }
+                button { class: "ghost",
+                    onclick: move |_| {
+                        load.set(None);
+                        spawn_forever(async move {
+                            let result = load_draft(ctx, d).await.map(|b| put(base, b));
+                            put(load, Some(result));
+                        });
+                    },
+                    "Réessayer"
+                }
+            }
+        },
+        (Some(Ok(())), None) => rsx! { CategoryMenu {} },
+        (Some(Ok(())), Some(category)) => {
             let body = match category {
                 Category::Styles => rsx! { designer::StylesPage {} },
                 Category::Identity => rsx! { IdentityPage {} },
@@ -795,7 +868,7 @@ fn IdentityPage() -> Element {
                     }
                 }
             }
-            p { class: "hint", "JPEG, PNG, WebP ou GIF animé, 8 Mo au plus." }
+            p { class: "hint", "JPEG, PNG, WebP ou GIF animé, 100 Mo au plus." }
         }
         section { class: "edit-section",
             h3 { "Bannière" }
@@ -816,7 +889,7 @@ fn IdentityPage() -> Element {
                     }
                 }
             }
-            p { class: "hint", "Format 3:1 conseillé, JPEG, PNG ou WebP." }
+            p { class: "hint", "Format 3:1 conseillé, JPEG, PNG, WebP ou GIF animé, 100 Mo au plus." }
         }
         section { class: "edit-section",
             label { class: "edit-field",

@@ -11,7 +11,7 @@ use web_sys::{Blob, BlobPropertyBag, HtmlAudioElement, Url};
 
 const RINGTONES_KEY: &str = "goofychat.custom_ringtones";
 const MAX_RINGTONES: usize = 10;
-const MAX_MP3_BYTES: usize = 15 * 1024 * 1024;
+const MAX_MP3_BYTES: usize = 100 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CustomRingtone {
@@ -61,7 +61,7 @@ pub async fn import_mp3(file: web_sys::File) -> Result<CustomRingtone, String> {
         return Err("Maximum 10 sonneries personnalisées.".into());
     }
     if file.size() > MAX_MP3_BYTES as f64 {
-        return Err("Fichier MP3 trop volumineux (15 Mo max).".into());
+        return Err("Fichier MP3 trop volumineux (100 Mo max).".into());
     }
     let bytes = local_store::read_file_bytes(&file).await?;
     if !looks_like_mp3(&bytes) {

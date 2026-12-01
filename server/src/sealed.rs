@@ -183,7 +183,9 @@ pub async fn put_profile(
     Json(mut input): Json<Sealed>,
 ) -> Result<StatusCode> {
     check(&mut input)?;
-    if !state.allow(user.id.to_string(), "profile", 20, Duration::from_secs(3600)) {
+    // 0.8.4: its own allowance. It shared PUT /api/me's 20 per hour, and every save of
+    // the editor used both, so after about ten saves in an hour nothing saved any more.
+    if !state.allow(user.id.to_string(), "sealed-profile", 60, Duration::from_secs(3600)) {
         return Err(slow_down());
     }
     let mut tx = state.db.begin().await?;

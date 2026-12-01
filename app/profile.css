@@ -205,7 +205,10 @@
   filter: blur(28px) saturate(1.4); opacity: .26; transform: scale(1.15);
 }
 .profile-card > *:not(.profile-particles) { position: relative; z-index: 1; }
-.profile-particles { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 3; }
+/* Own layer (will-change): each canvas frame then leaves the card below it alone, instead
+   of repainting the blurred banner tint under it on every frame. */
+.profile-particles { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 3;
+  will-change: transform; }
 
 /* Card styles */
 .card-style-glass {
@@ -416,6 +419,20 @@
   -webkit-background-clip: text; background-clip: text; color: transparent !important;
   filter: drop-shadow(0 1px 0 #0006);
 }
+
+/* 0.8.4: a looping frame or name effect repaints its spot every frame, and WebKitGTK
+   (Linux) does that on the CPU: a chat list full of them took ~30% CPU. They play only
+   where they are the point (.fx-live: profile card, chat header) and under the pointer;
+   lists show the first frame. Must stay after every frame-* and name-fx-* rule, whose
+   `animation` shorthand would set the play state back to running. */
+.avatar-framed::before, .name-fx { animation-play-state: paused; }
+.fx-live .avatar-framed::before, .fx-live .name-fx,
+.avatar-framed:hover::before, .name-fx:hover,
+:is(button, a, li):hover .avatar-framed::before, :is(button, a, li):hover .name-fx { animation-play-state: running; }
+@media (prefers-reduced-motion: reduce) {
+  :root:not([data-motion="full"]) .avatar-framed::before, :root:not([data-motion="full"]) .name-fx { animation: none; }
+}
+:root[data-motion="reduced"] .avatar-framed::before, :root[data-motion="reduced"] .name-fx { animation: none; }
 
 @keyframes gc-spin { to { transform: rotate(360deg); } }
 @keyframes gc-pulse-ring { 0%, 100% { transform: scale(1); opacity: .9; } 50% { transform: scale(1.07); opacity: 1; } }

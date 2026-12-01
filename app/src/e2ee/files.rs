@@ -22,7 +22,7 @@ use wasm_bindgen::{prelude::*, JsCast};
 use wasm_bindgen_futures::{future_to_promise, JsFuture};
 
 /// Largest encrypted file (the server's `MAX_UPLOAD_MB`).
-const MAX_BLOB: u64 = 100 * 1024 * 1024;
+const MAX_BLOB: u64 = 400 * 1024 * 1024;
 
 #[derive(Clone, PartialEq)]
 enum Loaded {

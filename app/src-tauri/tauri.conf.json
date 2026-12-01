@@ -12,6 +12,12 @@
   },
   "bundle": {
     "active": true,
+    "publisher": "Goofy Chat",
+    "copyright": "© 2026 Goofy Chat",
+    "category": "SocialNetworking",
+    "shortDescription": "Messagerie chiffrée de bout en bout entre amis",
+    "longDescription": "Goofy Chat : messages, appels, stories et publications entre amis, chiffrés de bout en bout, sur un serveur auto-hébergé.",
+    "homepage": "https://github.com/mBootx/GoofyChat",
     "android": { "minSdkVersion": 26 },
     "icon": ["icons/icon.png"]
   }

@@ -13,10 +13,10 @@ services:
       TURN_SECRET: ${TURN_SECRET}
       # Empty means anyone can create an account.
       INVITE_CODE: ${INVITE_CODE:-}
-      MAX_UPLOAD_MB: "100"
-      USER_QUOTA_MB: "5120"
-      TOTAL_QUOTA_MB: "51200"
-      TEMP_QUOTA_MB: "20480"
+      MAX_UPLOAD_MB: "400"
+      USER_QUOTA_MB: "15360"
+      TOTAL_QUOTA_MB: "102400"
+      TEMP_QUOTA_MB: "30720"
       # E2EE cutover (docs/plan-e2ee.md): apps older than this get "mettez à jour" (426)
       # and legacy plaintext tables become read-only. Off until MIN_APP_VERSION=0.7.0 is
       # added to .env, which is done only once the 0.7.0 apps are released.
@@ -55,7 +55,7 @@ services:
     security_opt:
       - no-new-privileges:true
     cap_drop: [ALL]
-    mem_limit: 512m
+    mem_limit: 1g
 
   turn:
     image: coturn/coturn:4.9

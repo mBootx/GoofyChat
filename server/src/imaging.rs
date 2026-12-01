@@ -60,11 +60,6 @@ pub fn probe(bytes: &[u8]) -> Option<Info> {
     (width > 0 && height > 0).then_some(Info { format, width, height })
 }
 
-/// Whether a WebP has an animation chunk (header only).
-pub fn webp_animated(bytes: &[u8]) -> bool {
-    WebPDecoder::new(Cursor::new(bytes)).is_ok_and(|d| d.has_animation())
-}
-
 /// Up to the first two frames of an animated GIF or WebP (full canvas, RGBA).
 fn first_frames(bytes: &[u8], format: ImageFormat) -> Option<Vec<RgbaImage>> {
     let frames = match format {

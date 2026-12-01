@@ -20,6 +20,8 @@ pub enum Panel {
     Music,
     /// 0.5.0: the sticker picker; a pick sends the sticker at once.
     Stickers,
+    /// 0.8.2: a new poll (group conversations).
+    Poll,
 }
 
 /// Whichever composer layer is open. `panel` and `replying` belong to the conversation.
@@ -62,6 +64,7 @@ pub fn ComposerPanel(id: i64, panel: Signal<Option<Panel>>, replying: Signal<Opt
                 on_close: move |_| panel.set(None),
             }
         },
+        Some(Panel::Poll) => rsx! { chat::polls::PollComposer { id, on_close: move |_| panel.set(None) } },
     }
 }
 
@@ -76,6 +79,8 @@ fn AttachMenu(id: i64, panel: Signal<Option<Panel>>) -> Element {
             camera.set(found);
         })
     });
+    // 0.8.2: polls are for groups (encrypted conversations only).
+    let group = crate::e2ee::ready() && ctx.conversations.read().iter().any(|c| c.id == id && c.is_group);
     rsx! {
         div { class: "backdrop", onclick: move |_| panel.set(None),
             div { class: "sheet attach-sheet", onclick: move |e| e.stop_propagation(),
@@ -117,7 +122,7 @@ fn AttachMenu(id: i64, panel: Signal<Option<Panel>>) -> Element {
                     },
                     div { class: "attach-icon", Icon { name: "download" } }
                     div { class: "attach-text",
-                        b { "Gros fichier (jusqu'à 1 Go · 24 h)" }
+                        b { "Gros fichier (jusqu'à 5 Go · 24 h)" }
                         span { "Tout type de fichier, supprimé automatiquement après 24 h" }
                     }
                     Icon { name: "chevron" }
@@ -129,6 +134,16 @@ fn AttachMenu(id: i64, panel: Signal<Option<Panel>>) -> Element {
                         span { "Les photos et vidéos sauvegardées depuis votre téléphone" }
                     }
                     Icon { name: "chevron" }
+                }
+                if group {
+                    button { class: "attach-option", onclick: move |_| panel.set(Some(Panel::Poll)),
+                        div { class: "attach-icon poll", Icon { name: "chart" } }
+                        div { class: "attach-text",
+                            b { "Sondage" }
+                            span { "Une question, jusqu'à 10 réponses, chiffré de bout en bout" }
+                        }
+                        Icon { name: "chevron" }
+                    }
                 }
             }
         }

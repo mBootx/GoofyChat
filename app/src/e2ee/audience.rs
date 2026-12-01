@@ -68,6 +68,10 @@ pub struct SealedProfile {
     pub profile_font_media: Option<String>,
     pub custom: ProfileCustom,
     pub files: Vec<FileRef>,
+    /// 0.8.4: grows with every save (ms since 1970, and always above the version the
+    /// editor started from). A device keeps the newest one it has seen, so a slow or
+    /// out-of-order fetch can no longer bring an older profile back. 0 before 0.8.4.
+    pub rev: u64,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -308,6 +312,11 @@ fn checked(mut p: SealedProfile) -> Option<SealedProfile> {
 }
 
 /// Opens `blob` as `owner`'s profile; true when what shows changed.
+///
+/// 0.8.4: a profile already open is kept when the new blob is older (lower `rev`: a fetch
+/// that started before a save and answered after it) or cannot be opened yet (keys still
+/// on their way). Both used to replace it, so the card fell back to an old or empty look
+/// while the editor showed the new one.
 fn learn(ctx: Ctx, owner: i64, blob: Option<&str>) -> bool {
     let Some(blob) = blob else {
         return PROFILES.with(|p| p.borrow_mut().remove(&owner)).is_some_and(|(_, opened)| opened.is_some());
@@ -317,6 +326,14 @@ fn learn(ctx: Ctx, owner: i64, blob: Option<&str>) -> bool {
         return false;
     }
     let opened: Option<SealedProfile> = open(ctx, owner, Purpose::Profile, blob).and_then(checked);
+    let held = PROFILES.with(|p| p.borrow().get(&owner).and_then(|(_, o)| o.as_ref().map(|o| o.rev)));
+    if let Some(held) = held {
+        match &opened {
+            None => return false,
+            Some(new) if new.rev < held => return false,
+            Some(_) => {}
+        }
+    }
     if let Some(profile) = &opened {
         for file in &profile.files {
             files::remember(file);
@@ -325,6 +342,26 @@ fn learn(ctx: Ctx, owner: i64, blob: Option<&str>) -> bool {
     let changed = opened.is_some();
     PROFILES.with(|p| p.borrow_mut().insert(owner, (blob.to_string(), opened)));
     changed
+}
+
+/// The editor's starting point: the server's own sealed profile itself, not the cache
+/// (which may hold another version). Ok(None): there is none yet. Err: this device cannot
+/// open it yet, and editing would overwrite it with an empty profile.
+pub fn open_own(ctx: Ctx, blob: Option<&str>) -> Result<Option<SealedProfile>, String> {
+    let Some(blob) = blob else { return Ok(None) };
+    let profile: SealedProfile = open(ctx, ctx.my_id(), Purpose::Profile, blob).ok_or_else(|| {
+        "Votre profil chiffré n'est pas encore lisible sur cet appareil (ses clés arrivent). Réessayez dans un instant."
+            .to_string()
+    })?;
+    for file in &profile.files {
+        files::remember(file);
+    }
+    Ok(Some(profile))
+}
+
+/// The version of `owner`'s profile this device has open, if it has one open.
+pub fn profile_rev(owner: i64) -> Option<u64> {
+    PROFILES.with(|p| p.borrow().get(&owner).and_then(|(_, o)| o.as_ref().map(|o| o.rev)))
 }
 
 /// A profile screen loaded: its private part replaces the empty public fields.
@@ -377,8 +414,12 @@ async fn encrypt_id(ctx: Ctx, id: &mut String, files: &mut Vec<FileRef>) -> Resu
 }
 
 /// Saves the private profile. Media still on the old plaintext storage are copied
-/// encrypted first; the server then deletes the plaintext ones.
+/// encrypted first; the server then deletes the plaintext ones. `profile.rev` is the
+/// version the editor started from; the saved one is newer than it and than now.
 pub async fn save_profile(ctx: Ctx, mut profile: SealedProfile) -> Result<(), String> {
+    let now = js_sys::Date::now().max(0.0) as u64;
+    let held = profile_rev(ctx.my_id()).unwrap_or(0);
+    profile.rev = now.max(profile.rev.max(held) + 1);
     let mut found = vec![];
     for id in [&mut profile.banner, &mut profile.name_font_media, &mut profile.profile_font_media]
         .into_iter()
@@ -560,6 +601,21 @@ pub fn open_post(ctx: Ctx, post: &proto::Post) -> Option<PostView> {
 
 /// Publishes a post. `items`: files uploaded with `GoofyCrypto.upload` (`e:` ids).
 pub async fn publish_post(ctx: Ctx, caption: String, items: Vec<PostItem>) -> Result<(proto::Post, PostView), String> {
+    let (body, sealed) = seal_post(ctx, caption, items).await?;
+    let post: proto::Post = api::post(&ctx.token(), "/api/posts", &body).await.map_err(|f| failure(ctx, f))?;
+    Ok((post, view_of(sealed)))
+}
+
+/// 0.8.2: replaces the caption of one of the user's posts; the files stay (re-sealed with
+/// the newest key, their own keys unchanged).
+pub async fn edit_post(ctx: Ctx, post_id: i64, caption: String, items: Vec<PostItem>) -> Result<(proto::Post, PostView), String> {
+    let (body, sealed) = seal_post(ctx, caption, items).await?;
+    let post: proto::Post =
+        api::put(&ctx.token(), &format!("/api/posts/{post_id}"), &body).await.map_err(|f| failure(ctx, f))?;
+    Ok((post, view_of(sealed)))
+}
+
+async fn seal_post(ctx: Ctx, caption: String, items: Vec<PostItem>) -> Result<(Sealed, SealedPost), String> {
     let mut sealed = SealedPost { caption, items: Vec::with_capacity(items.len()) };
     for item in items {
         let media = Some(files::encrypted(ctx, &item.media).await?);
@@ -578,9 +634,7 @@ pub async fn publish_post(ctx: Ctx, caption: String, items: Vec<PostItem>) -> Re
     }
     let refs = refs(sealed.items.iter().flat_map(|i| i.media.iter().chain(i.poster.iter())));
     let blob = seal(ctx, Purpose::Post, &sealed).await?;
-    let body = Sealed { blob, refs, guestbook_open: false };
-    let post: proto::Post = api::post(&ctx.token(), "/api/posts", &body).await.map_err(|f| failure(ctx, f))?;
-    Ok((post, view_of(sealed)))
+    Ok((Sealed { blob, refs, guestbook_open: false }, sealed))
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -595,8 +649,16 @@ pub fn open_comment(ctx: Ctx, owner: i64, comment: &proto::PostComment) -> Optio
         .map(|c| c.body.chars().take(proto::limits::POST_COMMENT_CHARS).collect())
 }
 
-/// Comments on `owner`'s post, sealed with their newest key this device has.
-pub async fn post_comment(ctx: Ctx, post_id: i64, owner: i64, body: String) -> Result<proto::PostComment, String> {
+/// Comments on `owner`'s post, sealed with their newest key this device has. 0.8.2: may
+/// answer a comment and mention people (both plaintext, for notifications).
+pub async fn post_comment(
+    ctx: Ctx,
+    post_id: i64,
+    owner: i64,
+    body: String,
+    reply_to: Option<i64>,
+    mentions: Vec<i64>,
+) -> Result<proto::PostComment, String> {
     if !ready() {
         return Err(NOT_READY.into());
     }
@@ -616,7 +678,7 @@ pub async fn post_comment(ctx: Ctx, post_id: i64, owner: i64, body: String) -> R
         })?;
         crypto::b64(&bytes)
     };
-    let body = Sealed { blob, refs: vec![], guestbook_open: false };
+    let body = proto::NewPostComment { blob, reply_to, mentions };
     api::post(&ctx.token(), &format!("/api/posts/{post_id}/comments"), &body).await.map_err(|f| failure(ctx, f))
 }
 

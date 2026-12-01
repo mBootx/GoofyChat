@@ -6,7 +6,7 @@
 const MAX_ITEMS = 10;                       // proto::limits::POST_ITEMS
 const MAX_SIDE = 1920;
 const JPEG_QUALITY = 0.86;
-const MAX_VIDEO_BYTES = 95 * 1024 * 1024;   // proto::limits::POST_VIDEO_BYTES
+const MAX_VIDEO_BYTES = 380 * 1024 * 1024;   // proto::limits::POST_VIDEO_BYTES
 const VIDEO_TYPES = ["video/mp4", "video/webm", "video/quicktime"];
 
 let pending = []; // [{ blob, name, video, url }]
@@ -75,7 +75,7 @@ export async function postPick(inputId) {
     try {
       if (type.startsWith("video/")) {
         if (!VIDEO_TYPES.includes(type)) throw "Format vidéo non pris en charge (MP4, WebM ou MOV).";
-        if (file.size > MAX_VIDEO_BYTES) throw "Vidéo trop lourde (95 Mo max).";
+        if (file.size > MAX_VIDEO_BYTES) throw "Vidéo trop lourde (380 Mo max).";
         const ext = type === "video/webm" ? "webm" : type === "video/quicktime" ? "mov" : "mp4";
         const blob = file.type ? file : new Blob([file], { type });
         const item = { blob, name: "post." + ext, video: true, url: URL.createObjectURL(blob) };
@@ -102,7 +102,7 @@ export function postRemove(index) {
   if (item) URL.revokeObjectURL(item.url);
 }
 
-// Forgets every prepared file (composer closed or published).
+// Forgets every prepared file (draft published or discarded).
 export function postClear() {
   for (const item of pending) URL.revokeObjectURL(item.url);
   pending = [];
@@ -185,6 +185,37 @@ export async function postUpload(onProgress) {
   }
   progress(1);
   return JSON.stringify(out);
+}
+
+// 0.8.2: feed videos play muted while mostly on screen and pause when scrolled away. Once
+// the user touches a video's controls (unmutes, pauses), it is left alone.
+let watcher = null;
+function autoplayWatcher() {
+  if (watcher || typeof IntersectionObserver !== "function") return watcher;
+  watcher = new IntersectionObserver((entries) => {
+    for (const { target: v, isIntersecting } of entries) {
+      if (v.dataset.touched) continue;
+      if (isIntersecting) {
+        v.muted = true;
+        v.play().catch(() => {});
+      } else if (!v.paused) {
+        v.pause();
+      }
+    }
+  }, { threshold: 0.6 });
+  return watcher;
+}
+
+export function postAutoplay(id) {
+  const v = document.getElementById(id);
+  const w = autoplayWatcher();
+  if (!v || !w || v.dataset.watched) return;
+  v.dataset.watched = "1";
+  v.loop = true;
+  const touched = () => { v.dataset.touched = "1"; };
+  v.addEventListener("volumechange", () => { if (!v.muted) touched(); });
+  v.addEventListener("pointerdown", touched, { once: true });
+  w.observe(v);
 }
 
 // Plays or pauses a post video (only the shown one plays).

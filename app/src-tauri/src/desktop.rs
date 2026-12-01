@@ -384,6 +384,7 @@ pub(crate) async fn check_update(app: AppHandle, shell: State<'_, Shell>) -> Res
 }
 
 /// Downloads `url` into `partial`, refusing a file too small to be an installer.
+#[cfg(not(windows))]
 fn download(url: &str, partial: &std::path::Path) -> Result<(), String> {
     let response = agent()?.get(url).call().map_err(|e| e.to_string())?;
     let mut file = std::fs::File::create(partial).map_err(|e| e.to_string())?;
@@ -396,30 +397,29 @@ fn download(url: &str, partial: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 0.8.3: the installer is downloaded by the default browser, and the user runs it. The
+/// app used to download it to %TEMP% and run it silently, which, with an unsigned
+/// executable, is what antivirus models call a dropper (Defender flagged the app).
+/// The browser download also gets Windows' own checks (Mark of the Web, SmartScreen).
+/// Returns false: the app keeps running until the installer closes it.
 #[cfg(windows)]
-fn apply(release: &Release) -> Result<(), String> {
-    let dir = std::env::temp_dir().join("GoofyChat-update");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let installer = dir.join(format!("GoofyChat-setup-{}.exe", release.version));
-    let partial = dir.join("download.part");
-    download(&release.url, &partial)?;
-    let _ = std::fs::remove_file(&installer);
-    std::fs::rename(&partial, &installer).map_err(|e| e.to_string())?;
-    // Tauri's NSIS installer: /P passive (progress bar only, closes the running
-    // app), /UPDATE keeps shortcuts and the start-with-Windows entry, /R
-    // starts the new version at the end.
-    std::process::Command::new(&installer)
-        .args(["/P", "/UPDATE", "/R"])
+fn apply(release: &Release) -> Result<bool, String> {
+    if !release.url.starts_with("https://github.com/") {
+        return Err("Adresse de téléchargement inattendue.".into());
+    }
+    std::process::Command::new("explorer.exe")
+        .arg(&release.url)
         .spawn()
-        .map(drop)
-        .map_err(|e| format!("Impossible de lancer l'installation : {e}"))
+        .map(|_| false)
+        .map_err(|e| format!("Impossible d'ouvrir le navigateur : {e}"))
 }
 
 /// Replaces the AppImage file in place (the running copy keeps its mounted
 /// image), then starts the new one once this instance has quit, since a second
 /// instance would only bring this window back.
+/// Returns true: this instance quits so the new one takes over.
 #[cfg(not(windows))]
-fn apply(release: &Release) -> Result<(), String> {
+fn apply(release: &Release) -> Result<bool, String> {
     use std::os::unix::fs::PermissionsExt;
     let current = std::env::var_os("APPIMAGE")
         .map(std::path::PathBuf::from)
@@ -438,13 +438,14 @@ fn apply(release: &Release) -> Result<(), String> {
     {
         restart.env_remove(name);
     }
-    restart.spawn().map(drop).map_err(|e| format!("Impossible de relancer Goofy Chat : {e}"))
+    restart.spawn().map(|_| true).map_err(|e| format!("Impossible de relancer Goofy Chat : {e}"))
 }
 
-/// Downloads the update found by `check_update`, installs it and quits; the
-/// new version starts by itself.
+/// Applies the update found by `check_update`. Linux: replaces the AppImage and quits (the
+/// new version starts by itself), answering "restart". Windows: opens the installer's
+/// download in the browser and keeps running, answering "browser".
 #[tauri::command]
-pub(crate) async fn install_update(app: AppHandle, shell: State<'_, Shell>, url: String) -> Result<(), String> {
+pub(crate) async fn install_update(app: AppHandle, shell: State<'_, Shell>, url: String) -> Result<String, String> {
     let release = shell.update.lock().unwrap().clone();
     let Some(release) = release.filter(|r| r.url == url) else {
         return Err("Mise à jour inconnue, relancez la recherche.".into());
@@ -456,9 +457,13 @@ pub(crate) async fn install_update(app: AppHandle, shell: State<'_, Shell>, url:
         .await
         .map_err(|e| e.to_string())?;
     match result {
-        Ok(_) => {
+        Ok(true) => {
             app.exit(0);
-            Ok(())
+            Ok("restart".into())
+        }
+        Ok(false) => {
+            shell.installing.store(false, Ordering::SeqCst);
+            Ok("browser".into())
         }
         Err(e) => {
             shell.installing.store(false, Ordering::SeqCst);
@@ -502,19 +507,30 @@ fn allow_media(window: &WebviewWindow) {
 // ---- WebKitGTK ----
 
 /// Turns on media capture and WebRTC, lets sounds play without a click (the
-/// ringtone), and grants the microphone and camera to the app's own page.
+/// ringtone), grants the microphone and camera to the app's own page, and trims
+/// WebKit's memory caches.
 /// Without a handler WebKitGTK denies every capture request.
 #[cfg(target_os = "linux")]
 fn allow_media(window: &WebviewWindow) {
     let _ = window.with_webview(|webview| {
         use webkit2gtk::glib::prelude::*;
-        use webkit2gtk::{PermissionRequestExt, SettingsExt, UserMediaPermissionRequest, WebViewExt};
+        use webkit2gtk::{
+            CacheModel, PermissionRequestExt, SettingsExt, UserMediaPermissionRequest, WebContextExt, WebViewExt,
+        };
 
         let view = webview.inner();
         if let Some(settings) = WebViewExt::settings(&view) {
             settings.set_enable_media_stream(true);
             settings.set_enable_webrtc(true);
             settings.set_media_playback_requires_user_gesture(false);
+            // 0.8.4: one page that never navigates: the back/forward page cache only holds memory.
+            settings.set_enable_page_cache(false);
+        }
+        // 0.8.4: WebKitGTK's default (WebBrowser) keeps large in-memory caches sized for
+        // a browser with many tabs. DocumentBrowser keeps a smaller one, still enough for
+        // avatars and media that come back on screen.
+        if let Some(context) = WebViewExt::context(&view) {
+            context.set_cache_model(CacheModel::DocumentBrowser);
         }
         view.connect_permission_request(|view, request| {
             let own = view.uri().is_some_and(|uri| {

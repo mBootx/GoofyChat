@@ -149,6 +149,7 @@ async fn migrate_profile(ctx: Ctx) -> Result<(), String> {
         profile_font_media: profile.user.profile_font_media,
         custom: profile.custom,
         files: vec![],
+        rev: 0,
     };
     audience::save_profile(ctx, sealed).await
 }
@@ -339,6 +340,7 @@ async fn prepare_legacy_message(
         temp_file: m.temp_file.clone(),
         mentions: m.mentions.clone(),
         files: layer_files,
+        ..Default::default()
     };
     let content = Content::Imported {
         legacy_id: m.id,

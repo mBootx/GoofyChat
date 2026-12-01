@@ -20,3 +20,7 @@
 }
 :root[data-motion="reduced"] { --dur-instant: 1ms; --dur-fast: 1ms; --dur-base: 1ms;
   --dur-slow: 1ms; --dur-slower: 1ms; --move: 0; --press-scale: 1; }
+
+/* 0.8.4: window hidden or not focused (bridge.js sets data-idle): nothing loops, so the
+   app costs no CPU while it sits behind other windows. Particles stop too (particles.rs). */
+:root[data-idle] *, :root[data-idle] *::before, :root[data-idle] *::after { animation-play-state: paused !important; }

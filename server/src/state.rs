@@ -51,10 +51,10 @@ impl Config {
         let folder = var("PHOTOS_FOLDER", "");
         Config {
             data_dir: var("DATA_DIR", "/data").into(),
-            max_upload: mb("MAX_UPLOAD_MB", "100"),
-            user_quota: mb("USER_QUOTA_MB", "5120"),
-            total_quota: mb("TOTAL_QUOTA_MB", "51200"),
-            temp_quota: mb("TEMP_QUOTA_MB", "20480"),
+            max_upload: mb("MAX_UPLOAD_MB", "400"),
+            user_quota: mb("USER_QUOTA_MB", "15360"),
+            total_quota: mb("TOTAL_QUOTA_MB", "102400"),
+            temp_quota: mb("TEMP_QUOTA_MB", "30720"),
             turn_host: var("TURN_HOST", ""),
             turn_secret: var("TURN_SECRET", ""),
             invite_code: var("INVITE_CODE", "").trim().to_string(),
@@ -170,6 +170,10 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         ("conversations", "legacy_claimed_at", "INTEGER"),
         // Feedback admins
         ("users", "is_admin", "INTEGER NOT NULL DEFAULT 0"),
+        // 0.8.2: pinned posts, caption edits, comment replies
+        ("posts", "pinned_at", "INTEGER"),
+        ("posts", "edited_at", "INTEGER"),
+        ("post_comments", "reply_to", "INTEGER"),
     ];
     for (table, column, kind) in COLUMNS {
         let found = sqlx::query("SELECT 1 FROM pragma_table_info(?) WHERE name = ?")
@@ -254,15 +258,43 @@ pub struct GroupCall {
     pub participants: Vec<i64>,
     /// 0.8.1: unix ms when it started.
     pub since: i64,
+    /// 0.8.2: everyone who was in it at some point.
+    pub people: Vec<i64>,
+    /// 0.8.2: the last one who hung up (still online), for the call line when the final
+    /// participant drops off instead.
+    pub left: Option<i64>,
 }
 
 impl GroupCall {
+    pub fn new(call_id: String, video: bool, starter: i64) -> Self {
+        GroupCall { call_id, video, participants: vec![starter], since: crate::auth::now_ms(), people: vec![starter], left: None }
+    }
+
     pub fn info(&self) -> proto::GroupCallInfo {
         proto::GroupCallInfo {
             call_id: self.call_id.clone(),
             video: self.video,
             participants: self.participants.clone(),
             since: self.since,
+        }
+    }
+
+    pub fn join(&mut self, user: i64) {
+        self.participants.push(user);
+        if !self.people.contains(&user) {
+            self.people.push(user);
+        }
+    }
+
+    /// The summary of the call once it is over; `last` writes the call line.
+    pub fn ended(&self, last: i64) -> proto::GroupCallEnded {
+        proto::GroupCallEnded {
+            call_id: self.call_id.clone(),
+            video: self.video,
+            since: self.since,
+            ended_at: crate::auth::now_ms(),
+            people: self.people.len() as i64,
+            last,
         }
     }
 }

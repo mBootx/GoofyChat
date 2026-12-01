@@ -74,6 +74,7 @@ pub fn ActivityPage() -> Element {
         div { class: "screen activity-page",
             header { h2 { "Activité" } }
             div { class: "list activity-feed-wrap",
+                crate::notices::NoticesSection {}
                 ActivityFeed {}
             }
         }
@@ -160,6 +161,7 @@ pub fn ActivityPane() -> Element {
     rsx! {
         div { class: "pane-head", h3 { "Activité" } }
         div { class: "pane-list activity-feed-wrap",
+            crate::notices::NoticesSection {}
             ActivityFeed {}
         }
     }

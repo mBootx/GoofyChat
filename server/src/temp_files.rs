@@ -48,7 +48,7 @@ pub async fn init(
     Json(input): Json<InitTempUpload>,
 ) -> Result<Json<InitTempResponse>> {
     if input.size == 0 || input.size > limits::TEMP_FILE_BYTES {
-        return Err(too_large("Taille autorisée : entre 1 octet et 1 Go."));
+        return Err(too_large("Taille autorisée : entre 1 octet et 5 Go."));
     }
     let name = sanitize_name(&input.name).ok_or_else(|| bad("Nom de fichier invalide."))?;
     let mime = sanitize_mime(&input.mime);

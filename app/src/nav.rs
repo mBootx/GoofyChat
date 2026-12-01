@@ -34,6 +34,7 @@ pub fn TabBar() -> Element {
     let current = *ctx.tab.read();
     let unread: i64 = ctx.conversations.read().iter().map(|c| c.unread).sum();
     let requests = ctx.requests.read().incoming.len();
+    let notices = crate::notices::unread();
     let me = ctx.session.read().as_ref().map(|s| s.user.clone());
     let class = move |tab: Tab| if current == tab { "tabbar-item on" } else { "tabbar-item" };
     rsx! {
@@ -52,6 +53,9 @@ pub fn TabBar() -> Element {
             button { class: class(Tab::Activity), onclick: move |_| ctx.go_tab(Tab::Activity),
                 Icon { name: "activity" }
                 span { "Activité" }
+                if notices > 0 {
+                    span { class: "badge", "{crate::notices::badge(notices)}" }
+                }
             }
             button { class: class(Tab::Me), onclick: move |_| ctx.go_tab(Tab::Me),
                 if let Some(user) = me {
@@ -117,6 +121,7 @@ fn UserPanel(side_open: bool) -> Element {
     let ctx = use_context::<Ctx>();
     let Some(me) = ctx.session.read().as_ref().map(|s| s.user.clone()) else { return rsx! {} };
     let id = me.id;
+    let notices = crate::notices::unread();
     rsx! {
         div { class: "user-panel",
             button { class: "user-panel-me", title: "Mon profil", onclick: move |_| ctx.open(Screen::Profile(id)),
@@ -130,6 +135,10 @@ fn UserPanel(side_open: bool) -> Element {
                 title: if side_open { "Masquer le panneau de droite" } else { "Afficher le panneau de droite" },
                 onclick: move |_| ctx.set_side_open(!side_open),
                 Icon { name: "activity" }
+                // 0.8.2: notifications wait in the right pane's Activité.
+                if notices > 0 && !side_open {
+                    span { class: "badge", "{crate::notices::badge(notices)}" }
+                }
             }
             button { class: "icon", title: "Réglages", onclick: move |_| ctx.open(Screen::Settings), Icon { name: "settings" } }
         }

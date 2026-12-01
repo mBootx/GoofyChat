@@ -18,6 +18,7 @@ mod mentions;
 mod messages;
 mod music;
 mod notes;
+mod notices;
 mod photos;
 mod posts;
 mod presence;

@@ -21,11 +21,12 @@ mod setup;
 
 pub use account::{add_sticker, load_stickers, remove_stickers};
 pub use audience::{
-    dress, dress_profile, learn_friends, learn_own, open_comment, open_entry, open_note, open_post, open_story,
-    post_comment, post_guestbook, post_note, post_story, profiles_changed, publish_post, save_profile, share_audience,
+    dress, dress_profile, edit_post, learn_friends, learn_own, open_comment, open_own, open_entry, open_note, open_post, open_story,
+    post_comment, post_guestbook, post_note, post_story, profiles_changed, publish_post, save_profile,
+    share_audience,
     PostItem, PostView, SealedProfile, SealedStory,
 };
-pub use content::{event_id, is_event};
+pub use content::{clean_poll, event_id, is_event};
 pub use devices::{on_device_link, DevicesSettings, EncryptionSettings, SafetyCodeModal};
 pub use files::{encrypted, install as install_uploads, media_url, plain_bytes, remember_plain, remember_temp, upload_bytes};
 pub use migrate::{CUTOFF_AT, MIGRATING};
@@ -909,6 +910,71 @@ pub async fn send_message(ctx: Ctx, conversation: i64, message: NewMessage) -> R
     Ok(())
 }
 
+/// 0.8.2: the line a finished call leaves in the conversation (old apps show the text).
+pub async fn send_call_log(ctx: Ctx, conversation: i64, log: proto::CallLog) -> Result<(), String> {
+    let body = Body { body: call_log_text(&log), call: Some(log), ..Default::default() };
+    let decoded = send(ctx, conversation, Content::Message(body), vec![]).await?;
+    after_send(ctx, decoded);
+    Ok(())
+}
+
+/// What a call's line says.
+pub fn call_log_text(log: &proto::CallLog) -> String {
+    let kind = if log.video { "Appel vidéo" } else { "Appel" };
+    if log.duration_ms == 0 {
+        return format!("📞 {kind} manqué");
+    }
+    let secs = log.duration_ms / 1000;
+    let length = match (secs / 3600, secs / 60 % 60, secs % 60) {
+        (0, 0, s) => format!("{s} s"),
+        (0, m, s) => format!("{m} min {s:02} s"),
+        (h, m, _) => format!("{h} h {m:02}"),
+    };
+    if log.group && log.people > 1 {
+        format!("📞 {kind} de groupe · {length} · {} personnes", log.people)
+    } else {
+        format!("📞 {kind} · {length}")
+    }
+}
+
+/// 0.8.2: shares a post in a conversation (old apps show the text).
+pub async fn share_post(ctx: Ctx, conversation: i64, post_id: i64, author: &proto::User, note: String) -> Result<(), String> {
+    let mut text = format!("📷 Publication de {}", author.display_name);
+    if !note.trim().is_empty() {
+        text = format!("{}\n{text}", note.trim());
+    }
+    let body = Body {
+        body: text,
+        post: Some(proto::SharedPost { post_id, author_id: author.id }),
+        ..Default::default()
+    };
+    let decoded = send(ctx, conversation, Content::Message(body), vec![]).await?;
+    after_send(ctx, decoded);
+    Ok(())
+}
+
+/// 0.8.2: a poll in a group conversation (old apps show the question and answers).
+pub async fn send_poll(ctx: Ctx, conversation: i64, poll: proto::Poll) -> Result<(), String> {
+    let mut text = format!("📊 {}", poll.question);
+    for option in &poll.options {
+        text.push_str(&format!("\n• {option}"));
+    }
+    let body = Body { body: text, poll: Some(poll), ..Default::default() };
+    let decoded = send(ctx, conversation, Content::Message(body), vec![]).await?;
+    after_send(ctx, decoded);
+    Ok(())
+}
+
+/// 0.8.2: the user's answer to a poll (an empty one takes it back).
+pub fn vote(ctx: Ctx, conversation: i64, target: i64, choices: Vec<u32>) {
+    spawn_forever(async move {
+        match send(ctx, conversation, Content::Reaction { target, emoji: None, vote: Some(choices) }, vec![]).await {
+            Ok(decoded) => show_own(ctx, &decoded),
+            Err(e) => ctx.notify(e),
+        }
+    });
+}
+
 /// New text of one of the user's encrypted messages.
 pub async fn edit(ctx: Ctx, conversation: i64, target: i64, text: String) -> Result<(), String> {
     let mentions = mentions(ctx, conversation, &text);
@@ -920,7 +986,7 @@ pub async fn edit(ctx: Ctx, conversation: i64, target: i64, text: String) -> Res
 /// The user's reaction to an encrypted message (none takes it back).
 pub fn react(ctx: Ctx, conversation: i64, target: i64, emoji: Option<String>) {
     spawn_forever(async move {
-        match send(ctx, conversation, Content::Reaction { target, emoji }, vec![]).await {
+        match send(ctx, conversation, Content::Reaction { target, emoji, vote: None }, vec![]).await {
             Ok(decoded) => show_own(ctx, &decoded),
             Err(e) => ctx.notify(e),
         }
