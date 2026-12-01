@@ -847,6 +847,19 @@ async fn group_calls_are_a_mesh() {
     };
     let (a, b, e, d) = (user(alice).await, user(bob).await, user(eve).await, user(dan).await);
     let mut rx: Vec<_> = [alice_id, bob_id, eve_id, dan_id].iter().map(|&id| listen(&state, id)).collect();
+    // 0.8.1: what Dan's "Rejoindre" bar is told.
+    let mut dan_bar = listen(&state, dan_id);
+    let bar = |rx: &mut tokio::sync::mpsc::Receiver<proto::ServerEvent>| -> Vec<Option<Vec<i64>>> {
+        drain(rx)
+            .into_iter()
+            .filter_map(|e| match e {
+                proto::ServerEvent::GroupCall { conversation_id, call } if conversation_id == conv => {
+                    Some(call.map(|c| c.participants))
+                }
+                _ => None,
+            })
+            .collect()
+    };
     let sig = |id: &str, action, to: Option<i64>| CallSignal {
         call_id: id.into(), conversation_id: conv, action, video: false, payload: Value::Null, to, group: false,
     };
@@ -858,6 +871,7 @@ async fn group_calls_are_a_mesh() {
     for i in 1..4 {
         assert_eq!(seen(i), vec![(A::Invite, alice_id, "c1".to_string())]);
     }
+    assert_eq!(bar(&mut dan_bar), vec![Some(vec![alice_id])]);
     // Calling again while a call is on: Bob is told to join that one.
     crate::ws::relay(&state, &b, sig("c2", A::Invite, None)).await;
     assert_eq!(seen(1), vec![(A::Invite, bob_id, "c1".to_string())]);
@@ -871,6 +885,7 @@ async fn group_calls_are_a_mesh() {
     assert_eq!(seen(0).len(), 1);
     assert_eq!(seen(1), vec![(A::Accept, eve_id, "c1".to_string())]);
     seen(2);
+    assert_eq!(bar(&mut dan_bar).last(), Some(&Some(vec![alice_id, bob_id, eve_id])));
 
     // Plaintext SDP offers, answers, ICE candidates and screen ids are never relayed by the
     // server (E2EE step 5: they travel end-to-end as Olm to-device messages).
@@ -885,6 +900,13 @@ async fn group_calls_are_a_mesh() {
     assert_eq!(seen(3).len(), 1);
     assert!(seen(0).is_empty());
 
+    // 0.8.1: someone in the call rings Dan again, him only; someone outside cannot.
+    crate::ws::relay(&state, &e, sig("c1", A::Invite, Some(dan_id))).await;
+    assert_eq!(seen(3), vec![(A::Invite, eve_id, "c1".to_string())]);
+    assert!(seen(0).is_empty() && seen(1).is_empty());
+    crate::ws::relay(&state, &d, sig("c1", A::Invite, Some(alice_id))).await;
+    assert!(seen(0).is_empty(), "Dan is not in the call: he cannot ring anyone");
+
     // Leaving: the others hear of it; the last one out stops the ringing everywhere.
     crate::ws::relay(&state, &b, sig("c1", A::Hangup, None)).await;
     assert_eq!(seen(0), vec![(A::Hangup, bob_id, "c1".to_string())]);
@@ -897,6 +919,7 @@ async fn group_calls_are_a_mesh() {
         assert_eq!(seen(i), vec![(A::Hangup, eve_id, "c1".to_string())]);
     }
     assert!(state.group_calls.lock().unwrap().is_empty());
+    assert_eq!(bar(&mut dan_bar).last(), Some(&None), "the bar goes when the call ends");
 
     // Joining an ended call says so.
     crate::ws::relay(&state, &d, sig("c1", A::Accept, None)).await;
@@ -3116,6 +3139,88 @@ mod e2ee {
         assert_eq!(kept_arch["stories"][0]["sealed"], sealed_blob(1, "story"));
         let (_, kept_gb) = vcall("GET", &format!("/api/users/{}/guestbook", alice.id), &alice.token, Value::Null).await;
         assert_eq!(kept_gb[0]["sealed"], sealed_blob(1, "gb"));
+    }
+
+    /// 0.8.1 posts: friends only, likes, comments, deletion with the files.
+    #[tokio::test]
+    async fn posts_likes_and_comments() {
+        let mut state = app_state("", "").await;
+        {
+            let config = std::sync::Arc::make_mut(&mut state.config);
+            config.max_upload = 1_000_000;
+            config.user_quota = 1_000_000;
+        }
+        let app = api::router(state.clone());
+        let (alice, alice_id) = account(&app, "alice").await;
+        let (bob, bob_id) = account(&app, "bob").await;
+        let (eve, _) = account(&app, "eve").await;
+        befriend(&app, &alice, alice_id, &bob, "bob").await;
+        let (_, blob) = upload_blob(&app, &alice, crypto::media::encrypt(b"photo").1).await;
+        let photo = blob["id"].as_str().unwrap().to_string();
+
+        // Publishing: the files must exist; friends hear of it.
+        let missing = json!({"blob": sealed_blob(1, "post"), "refs": ["inconnu"]});
+        assert_eq!(call(&app, "POST", "/api/posts", &alice, missing).await.0, StatusCode::BAD_REQUEST);
+        let mut bob_events = listen(&state, bob_id);
+        let (status, post) = call(&app, "POST", "/api/posts", &alice, json!({"blob": sealed_blob(1, "post"), "refs": [photo]})).await;
+        assert_eq!(status, StatusCode::OK, "{post}");
+        let id = post["id"].as_i64().unwrap();
+        assert!(drain(&mut bob_events).iter().any(|e| matches!(e, proto::ServerEvent::Post { post } if post.id == id)));
+        let (status, text_only) = call(&app, "POST", "/api/posts", &bob, json!({"blob": sealed_blob(1, "texte"), "refs": []})).await;
+        assert_eq!(status, StatusCode::OK, "{text_only}");
+
+        // Feeds: both see both posts, newest first; Eve sees nothing.
+        let (_, feed) = call(&app, "GET", "/api/posts", &alice, Value::Null).await;
+        assert_eq!((feed["posts"][0]["author"]["id"].clone(), feed["posts"][1]["id"].clone()), (json!(bob_id), json!(id)));
+        assert_eq!(feed["posts"][1]["sealed"], sealed_blob(1, "post"));
+        assert_eq!(call(&app, "GET", "/api/posts", &eve, Value::Null).await.1["posts"], json!([]));
+        let profile = format!("/api/users/{alice_id}/posts");
+        assert_eq!(call(&app, "GET", &profile, &bob, Value::Null).await.1["posts"][0]["id"], json!(id));
+        assert_eq!(call(&app, "GET", &profile, &eve, Value::Null).await.1["posts"], json!([]));
+
+        // Likes: once per person, counted, friends only.
+        let like = format!("/api/posts/{id}/like");
+        assert_eq!(call(&app, "PUT", &like, &eve, Value::Null).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(call(&app, "PUT", &like, &bob, Value::Null).await.1, json!({"likes": 1, "liked": true}));
+        assert_eq!(call(&app, "PUT", &like, &bob, Value::Null).await.1, json!({"likes": 1, "liked": true}));
+        assert_eq!(call(&app, "PUT", &like, &alice, Value::Null).await.1["likes"], 2);
+        let (_, likers) = call(&app, "GET", &format!("/api/posts/{id}/likes"), &bob, Value::Null).await;
+        assert_eq!(likers.as_array().unwrap().len(), 2);
+        assert_eq!(call(&app, "DELETE", &like, &alice, Value::Null).await.1, json!({"likes": 1, "liked": false}));
+        let (_, feed) = call(&app, "GET", "/api/posts", &bob, Value::Null).await;
+        assert_eq!((feed["posts"][1]["likes"].clone(), feed["posts"][1]["liked"].clone()), (json!(1), json!(true)));
+
+        // Comments: sealed, text only; the post's author may delete any of them.
+        let comments = format!("/api/posts/{id}/comments");
+        let with_file = json!({"blob": sealed_blob(1, "com"), "refs": [photo]});
+        assert_eq!(call(&app, "POST", &comments, &bob, with_file).await.0, StatusCode::BAD_REQUEST);
+        let text = json!({"blob": sealed_blob(1, "joli"), "refs": []});
+        assert_eq!(call(&app, "POST", &comments, &eve, text.clone()).await.0, StatusCode::NOT_FOUND);
+        let (status, first) = call(&app, "POST", &comments, &bob, text.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        call(&app, "POST", &comments, &alice, text).await;
+        let (_, list) = call(&app, "GET", &comments, &alice, Value::Null).await;
+        assert_eq!((list.as_array().unwrap().len(), list[0]["author"]["id"].clone()), (2, json!(bob_id)));
+        assert_eq!(call(&app, "GET", "/api/posts", &bob, Value::Null).await.1["posts"][1]["comments"], 2);
+        let alice_comment = format!("{comments}/{}", list[1]["id"]);
+        assert_eq!(call(&app, "DELETE", &alice_comment, &bob, Value::Null).await.0, StatusCode::NOT_FOUND, "not his");
+        let bob_comment = format!("{comments}/{}", first["id"]);
+        assert_eq!(call(&app, "DELETE", &bob_comment, &alice, Value::Null).await.0, StatusCode::NO_CONTENT);
+
+        // No longer friends: the post is hidden at once.
+        call(&app, "DELETE", &format!("/api/friends/{alice_id}"), &bob, Value::Null).await;
+        assert_eq!(call(&app, "GET", &comments, &bob, Value::Null).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(call(&app, "GET", "/api/posts", &bob, Value::Null).await.1["posts"].as_array().unwrap().len(), 1);
+
+        // Deleting: author only; the files go too.
+        let url = format!("/api/posts/{id}");
+        assert_eq!(call(&app, "DELETE", &url, &bob, Value::Null).await.0, StatusCode::NOT_FOUND);
+        let photo_url = format!("/api/blobs/{photo}");
+        assert_eq!(send(&app, Request::builder().uri(&photo_url).body(Body::empty()).unwrap()).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "DELETE", &url, &alice, Value::Null).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(send(&app, Request::builder().uri(&photo_url).body(Body::empty()).unwrap()).await.0, StatusCode::NOT_FOUND);
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM post_comments").fetch_one(&state.db).await.unwrap();
+        assert_eq!(n, 0, "comments go with their post");
     }
 }
 

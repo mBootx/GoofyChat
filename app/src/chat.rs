@@ -376,6 +376,8 @@ pub fn Chat(id: i64) -> Element {
     let online = peer_id.is_some_and(|p| ctx.is_online(p));
     let pressed_id = pressed().map(|p| p.id);
     let heart_on = heart();
+    // 0.8.1: a group call going on without this user (on any of their devices).
+    let ongoing = ctx.group_calls.read().get(&id).filter(|c| !c.participants.contains(&me)).cloned();
     let mut last_day = String::new();
     rsx! {
         div { class: "screen chat",
@@ -430,6 +432,31 @@ pub fn Chat(id: i64) -> Element {
             }
             if let Some(pinned) = pinned {
                 pins::PinnedBar { pinned, locked, on_jump: jump }
+            }
+            if let Some(info) = ongoing {
+                {
+                    let n = info.participants.len();
+                    let video = info.video;
+                    let label = if n == 1 { "1 personne".to_string() } else { format!("{n} personnes") };
+                    let names: Vec<String> = conversation
+                        .as_ref()
+                        .map(|c| c.members.iter().filter(|u| info.participants.contains(&u.id)).map(|u| u.display_name.clone()).collect())
+                        .unwrap_or_default();
+                    rsx! {
+                        div { class: "group-call-bar",
+                            span { class: "group-call-dot" }
+                            div { class: "group-call-text",
+                                b { if video { "Appel vidéo en cours" } else { "Appel en cours" } " · {label}" }
+                                if !names.is_empty() { small { "{names.join(\", \")}" } }
+                            }
+                            button { class: "primary small",
+                                onclick: { let t = title.clone(); move |_| js::start_group_call(id as f64, &t, video) },
+                                Icon { name: ui::pick(video, "video", "phone") }
+                                "Rejoindre"
+                            }
+                        }
+                    }
+                }
             }
             div { class: "messages", id: "messages",
                 if messages.len() >= 50 && !exhausted() {

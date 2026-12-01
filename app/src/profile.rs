@@ -759,6 +759,9 @@ pub fn ProfileScreen(user_id: i64) -> Element {
                                         && matches!(profile.relation, Relation::Me | Relation::Friend),
                                 }
                             }
+                            if matches!(profile.relation, Relation::Me | Relation::Friend) {
+                                crate::posts::ProfilePosts { key: "posts-{user_id}", user_id }
+                            }
                         }
                         if show_photos {
                             SharedPhotos { user_id }
@@ -848,6 +851,7 @@ pub fn MyProfile() -> Element {
                     button { class: "menu-item", onclick: move |_| ctx.open(Screen::Settings),
                         Icon { name: "settings" } span { "Réglages" } Icon { name: "chevron" } }
                 }
+                crate::posts::ProfilePosts { key: "my-posts-{me}", user_id: me }
             }
         }
     }

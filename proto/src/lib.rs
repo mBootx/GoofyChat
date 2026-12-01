@@ -186,6 +186,20 @@ pub mod limits {
     pub const TEMP_FILE_BYTES: u64 = 1024 * 1024 * 1024;
     pub const TEMP_CHUNK_BYTES: usize = 4 * 1024 * 1024;
     pub const TEMP_FILE_TTL_MS: i64 = 24 * 3600 * 1000;
+
+    // ---- 0.8.1: posts (docs/contract-0.8.1.md) ----
+    /// Photos and videos in one post.
+    pub const POST_ITEMS: usize = 10;
+    pub const POST_CAPTION_CHARS: usize = 2200;
+    /// A post's video (the whole file is encrypted in memory).
+    pub const POST_VIDEO_BYTES: i64 = 95 * MB;
+    pub const POST_COMMENT_CHARS: usize = 500;
+    /// Base64 length of one sealed comment.
+    pub const POST_COMMENT_SEALED: usize = 8 * 1024;
+    /// Posts per page of a feed.
+    pub const POSTS_PAGE: usize = 20;
+    /// Comments returned for one post (the newest ones).
+    pub const POST_COMMENTS: usize = 500;
 }
 
 // ---- 0.5.0: layers (text and stickers over a photo or video) ----
@@ -1647,6 +1661,56 @@ pub struct CallSignal {
 /// every other one.
 pub const GROUP_CALL_MAX: usize = 8;
 
+/// 0.8.1: a group conversation's ongoing call, as its members see it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct GroupCallInfo {
+    pub call_id: String,
+    pub video: bool,
+    /// User ids, the one who started it first.
+    pub participants: Vec<i64>,
+    /// Unix ms when it started.
+    pub since: i64,
+}
+
+// ---- 0.8.1: posts (docs/contract-0.8.1.md) ----
+
+/// A post: caption and files sealed with the author's audience key (purpose `post`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Post {
+    pub id: i64,
+    pub author: User,
+    pub created_at: i64,
+    pub sealed: String,
+    pub likes: i64,
+    /// The caller likes it.
+    pub liked: bool,
+    pub comments: i64,
+}
+
+/// `GET /api/posts?before=` and `GET /api/users/{id}/posts?before=`, newest first.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct PostPage {
+    pub posts: Vec<Post>,
+    pub next: Option<i64>,
+}
+
+/// A comment, sealed with the post author's audience key (purpose `post_comment`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct PostComment {
+    pub id: i64,
+    pub post_id: i64,
+    pub author: User,
+    pub created_at: i64,
+    pub sealed: String,
+}
+
+/// `PUT` / `DELETE /api/posts/{id}/like`.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default)]
+pub struct PostLikes {
+    pub likes: i64,
+    pub liked: bool,
+}
+
 /// Sent by a client over the WebSocket.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1728,6 +1792,16 @@ pub enum ServerEvent {
         #[serde(default)]
         from: Option<User>,
     },
+    /// 0.8.1: a group conversation's call started, changed (joined, left) or ended (none).
+    /// Sent to its members, and after `Ready` for every call under way.
+    GroupCall { conversation_id: i64, call: Option<GroupCallInfo> },
+    /// 0.8.1: posts. Sent to the author and the author's friends.
+    Post { post: Post },
+    PostGone { id: i64 },
+    /// `user` liked (or no longer likes) post `id`, which now has `likes`.
+    PostLiked { id: i64, likes: i64, user: User, liked: bool },
+    PostCommented { comment: PostComment, comments: i64 },
+    PostCommentGone { post_id: i64, id: i64, comments: i64 },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

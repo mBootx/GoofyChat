@@ -534,7 +534,11 @@ export function syncCallMedia() {
   };
   bind("local-video", call.local, true);
   if (call.group) {
-    for (const p of call.peers.values()) bind("remote-video-" + p.id, p.stream, false);
+    bind("local-screen", call.screenStream, true);
+    for (const p of call.peers.values()) {
+      bind("remote-video-" + p.id, p.stream, false);
+      bind("remote-screen-" + p.id, p.screen, true); // its sound, if any, is not shared
+    }
     if (call.since) updateCallTimer(call.since);
     return;
   }
@@ -568,7 +572,7 @@ function publish(message = "") {
   callTimer();
   if (call) window.dispatchEvent(new Event("goofy-call")); // pauses voice messages
   if (call) requestAnimationFrame(() => syncCallMedia());
-  const shareable = canShareScreen() && !call?.group;
+  const shareable = canShareScreen();
   report(JSON.stringify(call
     ? {
         group: !!call.group,
@@ -1066,7 +1070,9 @@ export function toggleCamera() {
 
 export async function startScreenShare() {
   const current = call;
-  if (!current || !current.pc || current.state !== "connected" || current.screenLocal) return;
+  if (!current || current.state !== "connected" || current.screenLocal) return;
+  if (current.group) return startGroupScreenShare(current);
+  if (!current.pc) return;
   if (!canShareScreen()) throw "Partage d'écran impossible.";
   let stream;
   try {
@@ -1120,6 +1126,15 @@ export function stopScreenShare() {
   current.screenStream = null;
   const el = document.getElementById("local-screen");
   if (el) el.srcObject = null;
+  if (current.group) {
+    for (const peer of current.peers.values()) {
+      if (!peer.screenSender) continue;
+      try { peer.pc?.removeTrack(peer.screenSender); } catch {}
+      peer.screenSender = null;
+      groupSignal(current, "screen", peer.id, { on: false });
+    }
+    return publish();
+  }
   if (current.screenSender && current.pc) {
     try { current.pc.removeTrack(current.screenSender); } catch {}
   }
@@ -1285,7 +1300,62 @@ function groupParticipants(current) {
     speaking: !!p.speaking,
     camera: !!p.camera,
     connected: p.state === "connected",
+    screen: !!p.screen,
   }));
+}
+
+// Rings a member of the group who is not in the call (declined, missed, or never rang).
+// The server checks that this user is in the call and the other one is not.
+export function ringMember(userId) {
+  const current = call;
+  if (!current?.group || current.state === "incoming" || !current.local) return;
+  groupSignal(current, "invite", userId);
+}
+
+// Group screen share: one more video track to every connected participant. Those who
+// connect later get it once their connection is up (see `groupPeer`).
+async function startGroupScreenShare(current) {
+  if (!canShareScreen()) throw "Partage d'écran impossible.";
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 24, width: { max: 1920 } }, audio: false });
+  } catch (e) {
+    if (e && (e.name === "NotAllowedError" || e.name === "AbortError")) return;
+    console.warn("[appel] partage d'écran :", e);
+    throw "Partage d'écran impossible.";
+  }
+  const track = stream.getVideoTracks()[0];
+  if (call !== current || current.screenLocal || !track) {
+    stream.getTracks().forEach((t) => t.stop());
+    if (call === current && !track) throw "Partage d'écran impossible.";
+    return;
+  }
+  try { track.contentHint = "detail"; } catch {}
+  current.screenStream = stream;
+  current.screenLocal = true;
+  track.onended = () => {
+    if (call === current && current.screenLocal) stopScreenShare();
+  };
+  for (const peer of current.peers.values()) {
+    if (peer.state === "connected") shareScreenWith(current, peer);
+  }
+  publish();
+}
+
+function shareScreenWith(current, peer) {
+  const stream = current.screenStream;
+  const track = stream?.getVideoTracks()[0];
+  if (!current.screenLocal || !track || !peer.pc || peer.screenSender) return;
+  groupSignal(current, "screen", peer.id, { on: true, stream: stream.id });
+  const sender = peer.pc.addTrack(track, stream);
+  peer.screenSender = sender;
+  // Each participant gets its own copy (mesh): keep it modest.
+  try {
+    const params = sender.getParameters();
+    if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
+    params.encodings[0].maxBitrate = 1_000_000;
+    sender.setParameters(params).catch(() => {});
+  } catch {}
 }
 
 function groupSignal(current, action, to, payload = null) {
@@ -1344,6 +1414,21 @@ async function groupPeer(current, user, offerer) {
   pc.ontrack = (e) => {
     if (call !== current) return;
     const track = e.track;
+    // The first stream is the microphone and camera (sent from the start); any other one
+    // is a screen share, added once the connection was up.
+    const sid = e.streams[0]?.id || "";
+    if (!peer.mainId) peer.mainId = sid;
+    if (sid && sid !== peer.mainId) {
+      if (track.kind !== "video") return;
+      peer.screen = new MediaStream([track]);
+      track.onended = () => {
+        if (call === current && peer.screen?.getVideoTracks()[0] === track) {
+          peer.screen = null;
+          publish();
+        }
+      };
+      return publish();
+    }
     for (const old of peer.stream.getTracks()) {
       if (old.kind === track.kind && old.id !== track.id) peer.stream.removeTrack(old);
     }
@@ -1377,6 +1462,8 @@ async function groupPeer(current, user, offerer) {
           startGroupSpeaking(current);
           try { window.GoofyNative?.call(true, current.video); } catch {}
         }
+        // Sharing the screen already: this newcomer gets it too (renegotiates).
+        shareScreenWith(current, peer);
         publish();
         break;
       case "disconnected":
@@ -1408,8 +1495,12 @@ function closePeer(current, peer, alone) {
   clearTimeout(peer.timer);
   try { peer.pc?.close(); } catch {}
   peer.stream?.getTracks().forEach((t) => t.stop());
-  const el = document.getElementById("remote-video-" + peer.id);
-  if (el) el.srcObject = null;
+  peer.screen?.getTracks().forEach((t) => t.stop());
+  peer.screen = null;
+  for (const id of ["remote-video-" + peer.id, "remote-screen-" + peer.id]) {
+    const el = document.getElementById(id);
+    if (el) el.srcObject = null;
+  }
   if (current.peers.get(peer.id) === peer) current.peers.delete(peer.id);
   if (!alone || call !== current) return;
   if (current.peers.size === 0 && current.since) return stop("", "Tout le monde a raccroché.");
@@ -1518,6 +1609,15 @@ async function handleGroupSignal(from, s) {
     case "ice": {
       const peer = current.peers.get(from.id);
       if (peer) return groupCandidate(peer, s.payload);
+      return;
+    }
+    case "screen": {
+      // "On" needs nothing: the track tells (see `ontrack`). "Off": the track only mutes.
+      const peer = current.peers.get(from.id);
+      if (peer && !s.payload?.on && peer.screen) {
+        peer.screen = null;
+        publish();
+      }
       return;
     }
   }

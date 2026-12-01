@@ -19,6 +19,7 @@ mod messages;
 mod music;
 mod notes;
 mod photos;
+mod posts;
 mod presence;
 mod profiles;
 mod sealed;

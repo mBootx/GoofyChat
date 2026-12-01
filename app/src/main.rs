@@ -19,6 +19,7 @@ mod notes;
 mod palette;
 mod particles;
 mod photos;
+mod posts;
 mod profile;
 mod rich_text;
 mod ringtone;
@@ -36,7 +37,7 @@ use futures_channel::mpsc;
 use futures_util::StreamExt;
 use proto::{Conversation, Friend, FriendRequests, Message, NoteEntry, ServerEvent, Session, Sticker, StoryReel, User};
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use wasm_bindgen::{prelude::Closure, JsValue};
 
 fn main() {
@@ -97,6 +98,10 @@ pub enum Overlay {
     Changelog,
     /// 0.7.0: "Ce jour-là" photo viewer, starting at this index of the home card's photos.
     DayPhotos { start: usize },
+    /// 0.8.1: write a post (`posts::PostComposer`).
+    PostComposer,
+    /// 0.8.1: one post with its comments (`posts::PostDetail`).
+    Post { post_id: i64 },
 }
 
 /// A newer desktop release, found by the desktop shell.
@@ -145,6 +150,9 @@ pub struct Ctx {
     pub notes: Signal<Vec<NoteEntry>>,
     /// The caller's sticker library, oldest first (`stickers::load`).
     pub stickers: Signal<Vec<Sticker>>,
+    // ---- 0.8.1 ----
+    /// Group calls going on in the user's conversations (`ServerEvent::GroupCall`).
+    pub group_calls: Signal<HashMap<i64, proto::GroupCallInfo>>,
 }
 
 impl Ctx {
@@ -196,6 +204,8 @@ impl Ctx {
         self.stories.set(vec![]);
         self.notes.set(vec![]);
         self.stickers.set(vec![]);
+        self.group_calls.set(HashMap::new());
+        posts::reset();
         music::stop("");
     }
 
@@ -430,13 +440,16 @@ impl Ctx {
     async fn handle(mut self, event: ServerEvent) {
         match event {
             ServerEvent::Ready => {
-                // (Re)connected: catch up on anything missed.
+                // (Re)connected: catch up on anything missed. Ongoing group calls follow
+                // this event, so calls that ended meanwhile drop out.
+                self.group_calls.set(HashMap::new());
                 self.load_blocked().await;
                 activity::load(self).await;
                 friends::load(self).await;
                 stories::load(self).await;
                 notes::load(self).await;
                 stickers::load(self).await;
+                posts::load(self).await;
                 let open = self.screen.peek().clone();
                 match open {
                     Screen::Chat(id) => {
@@ -502,6 +515,7 @@ impl Ctx {
                 friends::on_friends(self, notice).await;
                 stories::load(self).await;
                 notes::load(self).await;
+                posts::load(self).await;
             }
             ServerEvent::Presence { user_id, online } => friends::on_presence(self, user_id, online),
             ServerEvent::UserChanged { user } => friends::on_user_changed(self, user),
@@ -530,6 +544,23 @@ impl Ctx {
             ServerEvent::Rotate { .. } => self.refresh().await,
             ServerEvent::DeviceLink => e2ee::on_device_link(),
             ServerEvent::Feedback { from } => feedback::on_feedback(self, from),
+            // 0.8.1 (docs/contract-0.8.1.md).
+            ServerEvent::Post { post } => posts::on_post(self, post),
+            ServerEvent::PostGone { id } => posts::on_gone(id),
+            ServerEvent::PostLiked { id, likes, user, liked } => posts::on_liked(self, id, likes, user, liked),
+            ServerEvent::PostCommented { comment, comments } => posts::on_commented(self, comment, comments),
+            ServerEvent::PostCommentGone { post_id, id, comments } => posts::on_comment_gone(post_id, id, comments),
+            ServerEvent::GroupCall { conversation_id, call } => {
+                let mut calls = self.group_calls.write();
+                match call {
+                    Some(call) => {
+                        calls.insert(conversation_id, call);
+                    }
+                    None => {
+                        calls.remove(&conversation_id);
+                    }
+                }
+            }
             ServerEvent::Outdated => {
                 let msg = "Cette version de Goofy Chat est trop ancienne : installez la mise à jour.";
                 *api::OUTDATED.write() = Some(msg.into());
@@ -582,6 +613,7 @@ fn App() -> Element {
         side_open: Signal::new(music::pref("side.open") != "0"),
         notes: Signal::new(vec![]),
         stickers: Signal::new(vec![]),
+        group_calls: Signal::new(HashMap::new()),
     });
     let mut call = use_signal(call::CallView::default);
     let mut app_ver = use_signal(|| changelog::APP_VERSION.to_string());
@@ -778,6 +810,8 @@ fn App() -> Element {
                             Overlay::Note { user_id } => rsx! { notes::NoteViewer { key: "{user_id}", user_id } },
                             Overlay::StickerMaker => rsx! { stickers::StickerMaker {} },
                             Overlay::DayPhotos { start } => rsx! { photos::DayViewer { key: "{start}", start } },
+                            Overlay::PostComposer => rsx! { posts::PostComposer {} },
+                            Overlay::Post { post_id } => rsx! { posts::PostDetail { key: "{post_id}", post_id } },
                             Overlay::Changelog => rsx! {
                                 changelog::ChangelogModal {
                                     version: app_ver(),

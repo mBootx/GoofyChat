@@ -252,6 +252,19 @@ pub struct GroupCall {
     pub call_id: String,
     pub video: bool,
     pub participants: Vec<i64>,
+    /// 0.8.1: unix ms when it started.
+    pub since: i64,
+}
+
+impl GroupCall {
+    pub fn info(&self) -> proto::GroupCallInfo {
+        proto::GroupCallInfo {
+            call_id: self.call_id.clone(),
+            video: self.video,
+            participants: self.participants.clone(),
+            since: self.since,
+        }
+    }
 }
 
 type Sockets = HashMap<i64, Vec<mpsc::Sender<ServerEvent>>>;

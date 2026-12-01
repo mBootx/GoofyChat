@@ -5,7 +5,7 @@ use crate::{
     auth::{self, now_ms, Auth, UserRow, USER_COLS},
     blobs, downtify,
     error::{bad, not_found, Error, Result},
-    events, feedback, friends, internal, keys, legacy, links, media, messages, music, notes, photos, profiles,
+    events, feedback, friends, internal, keys, legacy, links, media, messages, music, notes, photos, posts, profiles,
     state::AppState,
     sealed, stickers, stories, temp_files, ui, version, ws,
 };
@@ -71,6 +71,13 @@ pub fn router(state: AppState) -> Router {
         .route("/api/me/sealed", put(sealed::put_profile))
         .route("/api/users/{id}/guestbook/sealed", post(sealed::post_guestbook))
         .route("/api/keys/audience", get(sealed::get_audience).put(sealed::put_audience))
+        .route("/api/posts", get(posts::feed).post(posts::create))
+        .route("/api/posts/{id}", delete(posts::delete))
+        .route("/api/posts/{id}/like", put(posts::like).delete(posts::unlike))
+        .route("/api/posts/{id}/likes", get(posts::likers))
+        .route("/api/posts/{id}/comments", get(posts::comments).post(posts::comment))
+        .route("/api/posts/{id}/comments/{comment}", delete(posts::delete_comment))
+        .route("/api/users/{id}/posts", get(posts::of_user))
         .route("/api/feedback", get(feedback::list).post(feedback::submit))
         .route("/api/feedback/{id}", put(feedback::update).delete(feedback::delete))
         .route("/api/admins/{id}", put(feedback::set_admin))

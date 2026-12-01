@@ -21,8 +21,9 @@ mod setup;
 
 pub use account::{add_sticker, load_stickers, remove_stickers};
 pub use audience::{
-    dress, dress_profile, learn_friends, learn_own, open_entry, open_note, open_story, post_guestbook, post_note,
-    post_story, profiles_changed, save_profile, share_audience, SealedProfile, SealedStory,
+    dress, dress_profile, learn_friends, learn_own, open_comment, open_entry, open_note, open_post, open_story,
+    post_comment, post_guestbook, post_note, post_story, profiles_changed, publish_post, save_profile, share_audience,
+    PostItem, PostView, SealedProfile, SealedStory,
 };
 pub use content::{event_id, is_event};
 pub use devices::{on_device_link, DevicesSettings, EncryptionSettings, SafetyCodeModal};

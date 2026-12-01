@@ -325,6 +325,35 @@ CREATE TABLE IF NOT EXISTS feedback (
 );
 CREATE INDEX IF NOT EXISTS idx_feedback_user ON feedback(user_id);
 
+-- 0.8.1 posts (docs/contract-0.8.1.md). `sealed`: caption and files, sealed with the
+-- author's audience key; the files are blobs kept by blob_refs kind 'post'.
+CREATE TABLE IF NOT EXISTS posts (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    author_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    sealed     TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_posts_author ON posts(author_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS post_likes (
+    post_id    INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (post_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_post_likes_user ON post_likes(user_id);
+
+-- Sealed with the post author's audience key.
+CREATE TABLE IF NOT EXISTS post_comments (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    post_id    INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    author_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    sealed     TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_post_comments_post ON post_comments(post_id, id);
+CREATE INDEX IF NOT EXISTS idx_post_comments_author ON post_comments(author_id);
+
 -- ---- E2EE (docs/plan-e2ee.md): the server stores and routes, never reads. ----
 
 -- Public part of each user's master signing key.

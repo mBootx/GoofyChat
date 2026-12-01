@@ -152,6 +152,7 @@ pub(super) fn received(ctx: Ctx) {
     PROFILES.with(|p| p.borrow_mut().retain(|_, (_, opened)| opened.is_some()));
     learn_friends(ctx);
     crate::stories::reopen_archive(ctx);
+    crate::posts::reopen(ctx);
     spawn_forever(async move {
         learn_own(ctx).await;
         crate::notes::load(ctx).await;
@@ -489,6 +490,134 @@ pub async fn post_story(ctx: Ctx, mut story: SealedStory) -> Result<Story, Strin
     let mut posted: Story = api::post(&ctx.token(), "/api/stories/sealed", &body).await.map_err(|f| failure(ctx, f))?;
     fill_story(&mut posted, story);
     Ok(posted)
+}
+
+// ---- posts (0.8.1, docs/contract-0.8.1.md) ----
+
+/// One photo or video of a post, as sealed.
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+struct SealedItem {
+    media: Option<FileRef>,
+    poster: Option<FileRef>,
+    video: bool,
+    width: i64,
+    height: i64,
+    duration_ms: i64,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct SealedPost {
+    caption: String,
+    items: Vec<SealedItem>,
+}
+
+/// A photo or video of a post: `e:` media ids whose keys this device knows.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct PostItem {
+    pub media: String,
+    pub poster: Option<String>,
+    pub video: bool,
+    pub width: i64,
+    pub height: i64,
+    pub duration_ms: i64,
+}
+
+/// What an opened post shows.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct PostView {
+    pub caption: String,
+    pub items: Vec<PostItem>,
+}
+
+fn view_of(sealed: SealedPost) -> PostView {
+    let mut items = Vec::new();
+    for item in sealed.items.into_iter().take(proto::limits::POST_ITEMS) {
+        let Some(media) = item.media else { continue };
+        files::remember(&media);
+        if let Some(poster) = &item.poster {
+            files::remember(poster);
+        }
+        items.push(PostItem {
+            media: media.media().id,
+            poster: item.poster.map(|p| p.media().id),
+            video: item.video,
+            width: item.width.max(0),
+            height: item.height.max(0),
+            duration_ms: item.duration_ms.max(0),
+        });
+    }
+    let caption: String = sealed.caption.chars().take(proto::limits::POST_CAPTION_CHARS).collect();
+    PostView { caption, items }
+}
+
+/// Opens a post (none while its author's key has not arrived).
+pub fn open_post(ctx: Ctx, post: &proto::Post) -> Option<PostView> {
+    open::<SealedPost>(ctx, post.author.id, Purpose::Post, &post.sealed).map(view_of)
+}
+
+/// Publishes a post. `items`: files uploaded with `GoofyCrypto.upload` (`e:` ids).
+pub async fn publish_post(ctx: Ctx, caption: String, items: Vec<PostItem>) -> Result<(proto::Post, PostView), String> {
+    let mut sealed = SealedPost { caption, items: Vec::with_capacity(items.len()) };
+    for item in items {
+        let media = Some(files::encrypted(ctx, &item.media).await?);
+        let poster = match &item.poster {
+            Some(id) => Some(files::encrypted(ctx, id).await?),
+            None => None,
+        };
+        sealed.items.push(SealedItem {
+            media,
+            poster,
+            video: item.video,
+            width: item.width,
+            height: item.height,
+            duration_ms: item.duration_ms,
+        });
+    }
+    let refs = refs(sealed.items.iter().flat_map(|i| i.media.iter().chain(i.poster.iter())));
+    let blob = seal(ctx, Purpose::Post, &sealed).await?;
+    let body = Sealed { blob, refs, guestbook_open: false };
+    let post: proto::Post = api::post(&ctx.token(), "/api/posts", &body).await.map_err(|f| failure(ctx, f))?;
+    Ok((post, view_of(sealed)))
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct SealedComment {
+    body: String,
+}
+
+/// Opens a comment on `owner`'s post (none while the key is missing).
+pub fn open_comment(ctx: Ctx, owner: i64, comment: &proto::PostComment) -> Option<String> {
+    open::<SealedComment>(ctx, owner, Purpose::PostComment, &comment.sealed)
+        .map(|c| c.body.chars().take(proto::limits::POST_COMMENT_CHARS).collect())
+}
+
+/// Comments on `owner`'s post, sealed with their newest key this device has.
+pub async fn post_comment(ctx: Ctx, post_id: i64, owner: i64, body: String) -> Result<proto::PostComment, String> {
+    if !ready() {
+        return Err(NOT_READY.into());
+    }
+    let comment = SealedComment { body };
+    let blob = if owner == ctx.my_id() {
+        seal(ctx, Purpose::PostComment, &comment).await?
+    } else {
+        let json = serde_json::to_vec(&comment).map_err(|e| e.to_string())?;
+        let mut sealed = need(|k| k.seal_for_audience(owner, Purpose::PostComment, &json))?;
+        if sealed == Err(Error::MissingKey) {
+            sync(ctx).await;
+            sealed = need(|k| k.seal_for_audience(owner, Purpose::PostComment, &json))?;
+        }
+        let bytes = sealed.map_err(|e| match e {
+            Error::MissingKey => "Impossible de commenter pour l'instant : réessayez quand son auteur aura ouvert l'app.".to_string(),
+            other => crypto_error(other),
+        })?;
+        crypto::b64(&bytes)
+    };
+    let body = Sealed { blob, refs: vec![], guestbook_open: false };
+    api::post(&ctx.token(), &format!("/api/posts/{post_id}/comments"), &body).await.map_err(|f| failure(ctx, f))
 }
 
 // ---- guestbook ----

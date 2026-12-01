@@ -55,6 +55,69 @@ pub struct Participant {
     pub camera: bool,
     #[serde(default)]
     pub connected: bool,
+    /// Sharing their screen (0.8.1): shown in `remote-screen-{id}`.
+    #[serde(default)]
+    pub screen: bool,
+}
+
+/// Whose screen the group stage shows large: 0 is this user's own.
+fn screen_focus(call: &CallView, chosen: Option<i64>) -> Option<i64> {
+    let sharing = |id: i64| if id == 0 { call.screen_local } else { call.participants.iter().any(|p| p.id == id && p.screen) };
+    chosen
+        .filter(|&id| sharing(id))
+        .or_else(|| call.participants.iter().find(|p| p.screen).map(|p| p.id))
+        .or(if call.screen_local { Some(0) } else { None })
+}
+
+/// Group call: members of the conversation who are not in the call, to ring again.
+#[component]
+fn RingPanel(call: CallView, on_close: EventHandler<()>) -> Element {
+    let ctx = use_context::<Ctx>();
+    let mut rung = use_signal(Vec::<i64>::new);
+    let me = ctx.my_id();
+    let members: Vec<proto::User> = ctx
+        .conversations
+        .read()
+        .iter()
+        .find(|c| c.id == call.conversation)
+        .map(|c| c.members.iter().filter(|u| u.id != me && !call.participants.iter().any(|p| p.id == u.id)).cloned().collect())
+        .unwrap_or_default();
+    rsx! {
+        div { class: "call-ring-panel",
+            div { class: "call-ring-head",
+                b { "Faire sonner" }
+                button { class: "icon", title: "Fermer", onclick: move |_| on_close.call(()), ui::Icon { name: "hangup" } }
+            }
+            if members.is_empty() {
+                div { class: "call-ring-empty", "Tout le monde est déjà dans l'appel." }
+            }
+            for user in members {
+                {
+                    let id = user.id;
+                    let ringing = rung.read().contains(&id);
+                    rsx! {
+                        div { key: "{id}", class: "call-ring-row",
+                            ui::UserAvatar { user: user.clone(), small: true }
+                            span { class: "call-ring-name", "{user.display_name}" }
+                            button { class: if ringing { "call-ring-btn done" } else { "call-ring-btn" }, disabled: ringing,
+                                onclick: move |_| {
+                                    js::ring_member(id as f64);
+                                    rung.write().push(id);
+                                    // Can ring again once this ring is over.
+                                    spawn(async move {
+                                        gloo_timers::future::TimeoutFuture::new(30_000).await;
+                                        rung.write().retain(|&r| r != id);
+                                    });
+                                },
+                                ui::Icon { name: "phone" }
+                                if ringing { "Ça sonne…" } else { "Faire sonner" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Columns of the group call grid for `tiles` tiles.
@@ -68,10 +131,41 @@ fn group_columns(tiles: usize, wide: bool) -> usize {
     }
 }
 
-/// Group call screen: a tile per participant (camera or photo), speaking rings.
+/// Group call screen: a tile per participant (camera or photo), speaking rings, a shared
+/// screen large above the tiles, and ringing members again.
 #[component]
 fn GroupStage(call: CallView, wide: bool) -> Element {
     let ctx = use_context::<Ctx>();
+    let mut chosen = use_signal(|| None::<i64>);
+    let mut ring_open = use_signal(|| false);
+    let mut fullscreen = use_signal(|| false);
+    let focus = screen_focus(&call, chosen());
+    let sharers: Vec<(i64, String)> = call
+        .participants
+        .iter()
+        .filter(|p| p.screen)
+        .map(|p| (p.id, p.name.clone()))
+        .chain(call.screen_local.then(|| (0, "Vous".to_string())))
+        .collect();
+    let sharing_now = call.screen_local;
+    let toggle_share = move |_| {
+        if sharing_now {
+            js::stop_screen_share();
+        } else {
+            spawn(async move {
+                if let Err(e) = js::start_screen_share().await {
+                    let msg = e.as_string().unwrap_or_else(|| "Partage d'écran impossible.".into());
+                    if !msg.is_empty() {
+                        ctx.notify(msg);
+                    }
+                }
+            });
+        }
+    };
+    let toggle_fs = move |_| {
+        js::toggle_fullscreen("call-stage");
+        fullscreen.set(!fullscreen());
+    };
     let me = ctx.session.read().as_ref().map(|s| s.user.clone());
     let me_name = me.as_ref().map(|u| u.display_name.clone()).unwrap_or_else(|| "Vous".to_string());
     let me_photo = me.as_ref().and_then(|u| u.avatar.clone());
@@ -93,8 +187,19 @@ fn GroupStage(call: CallView, wide: bool) -> Element {
     };
     let count = call.participants.len() + 1;
     let class = if wide { "call stage group-call" } else { "call stage group-call full" };
+    let focus_name = match focus {
+        Some(0) => "Vous partagez votre écran".to_string(),
+        Some(id) => {
+            let name = call.participants.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_default();
+            format!("Écran de {name}")
+        }
+        None => String::new(),
+    };
+    let grid_class = if focus.is_some() { "call-grid group call-strip" } else { "call-grid group" };
+    let grid_style = if focus.is_some() { String::new() } else { format!("grid-template-columns: repeat({columns}, minmax(0, 1fr))") };
     rsx! {
-        div { id: "call-stage", class, onmounted: move |_| js::sync_call_media(),
+        div { id: "call-stage", class: if focus.is_some() { format!("{class} sharing") } else { class.to_string() },
+            onmounted: move |_| js::sync_call_media(),
             div { class: "call-top",
                 div { class: "call-meta",
                     h2 { "{title}" }
@@ -106,7 +211,32 @@ fn GroupStage(call: CallView, wide: bool) -> Element {
                     }
                 }
             }
-            div { class: "call-grid group", style: "grid-template-columns: repeat({columns}, minmax(0, 1fr))",
+            if let Some(id) = focus {
+                div { class: "call-focus", title: "Double-clic pour le plein écran", ondoubleclick: toggle_fs,
+                    if id == 0 {
+                        video { key: "screen-{id}", id: "local-screen", autoplay: true, playsinline: true, muted: true,
+                            onmounted: move |_| js::sync_call_media() }
+                    } else {
+                        video { key: "screen-{id}", id: "remote-screen-{id}", autoplay: true, playsinline: true, muted: true,
+                            onmounted: move |_| js::sync_call_media() }
+                    }
+                    div { class: "call-screen-pill",
+                        ui::Icon { name: "screen" }
+                        "{focus_name}"
+                    }
+                    if sharers.len() > 1 {
+                        div { class: "call-screen-switch",
+                            for (sid, name) in sharers.clone() {
+                                button { key: "{sid}", class: if sid == id { "on" } else { "" },
+                                    onclick: move |e| { e.stop_propagation(); chosen.set(Some(sid)); },
+                                    "{name}"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            div { class: grid_class, style: grid_style,
                 div { class: ui::pick(call.speaking_local, "call-tile speaking", "call-tile"), style: "{tile_tint(&me_name)}",
                     video { id: "local-video", class: ui::pick(show_local_cam, "mirror", "media-hidden"),
                         autoplay: true, playsinline: true, muted: true }
@@ -132,11 +262,15 @@ fn GroupStage(call: CallView, wide: bool) -> Element {
                             }
                         }
                         div { class: "call-tile-label",
+                            if p.screen { ui::Icon { name: "screen" } }
                             "{p.name}"
                             if !p.connected { " · connexion…" }
                         }
                     }
                 }
+            }
+            if ring_open() {
+                RingPanel { call: call.clone(), on_close: move |_| ring_open.set(false) }
             }
             div { class: "call-dock",
                 div { class: "call-bar",
@@ -152,6 +286,28 @@ fn GroupStage(call: CallView, wide: bool) -> Element {
                             title: ui::pick(call.camera_off, "Activer la caméra", "Couper la caméra"),
                             onclick: move |_| js::toggle_camera(),
                             ui::Icon { name: ui::pick(call.camera_off, "videooff", "video") }
+                        }
+                    }
+                    if call.can_share && call.state == "connected" {
+                        button {
+                            class: ui::pick(call.screen_local, "round accent", "round"),
+                            title: ui::pick(call.screen_local, "Arrêter le partage", "Partager l'écran"),
+                            onclick: toggle_share,
+                            ui::Icon { name: ui::pick(call.screen_local, "screenoff", "screen") }
+                        }
+                    }
+                    button {
+                        class: ui::pick(ring_open(), "round accent", "round"),
+                        title: "Faire sonner un membre",
+                        onclick: move |_| ring_open.set(!ring_open()),
+                        ui::Icon { name: "userplus" }
+                    }
+                    if focus.is_some() {
+                        button {
+                            class: "round",
+                            title: ui::pick(fullscreen(), "Quitter le plein écran", "Plein écran"),
+                            onclick: toggle_fs,
+                            ui::Icon { name: ui::pick(fullscreen(), "shrink", "expand") }
                         }
                     }
                     button { class: "round red", title: "Quitter l'appel", onclick: move |_| js::hangup(),

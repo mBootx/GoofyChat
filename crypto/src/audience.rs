@@ -20,6 +20,10 @@ pub enum Purpose {
     Story,
     /// An entry written on the owner's profile (by a friend).
     Guestbook,
+    /// 0.8.1: a post's caption and files.
+    Post,
+    /// 0.8.1: a comment on one of the owner's posts (by the owner or a friend).
+    PostComment,
 }
 
 impl Purpose {
@@ -29,6 +33,8 @@ impl Purpose {
             Purpose::Note => "note",
             Purpose::Story => "story",
             Purpose::Guestbook => "guestbook",
+            Purpose::Post => "post",
+            Purpose::PostComment => "post_comment",
         }
     }
 }
@@ -89,6 +95,9 @@ mod tests {
         assert_eq!(key.open(Purpose::Note, &blob).unwrap(), b"au cinema");
         // Wrong purpose, epoch or owner.
         assert!(key.open(Purpose::Story, &blob).is_err());
+        let post = key.seal(Purpose::Post, b"vacances");
+        assert!(key.open(Purpose::PostComment, &post).is_err(), "a post is no comment");
+        assert_eq!(key.open(Purpose::Post, &post).unwrap(), b"vacances");
         assert!(key.rotate().open(Purpose::Note, &blob).is_err());
         let other_owner = AudienceKey { owner: 6, ..key.clone() };
         assert!(other_owner.open(Purpose::Note, &blob).is_err());

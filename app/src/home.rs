@@ -121,7 +121,7 @@ fn FriendBubble(item: FriendItem) -> Element {
     }
 }
 
-/// The mobile "Accueil" tab: header with own avatar, stories row, then the posts placeholder.
+/// The mobile "Accueil" tab: header with own avatar, stories row, then the friends' posts.
 #[component]
 pub fn HomeTab() -> Element {
     let ctx = use_context::<Ctx>();
@@ -140,7 +140,7 @@ pub fn HomeTab() -> Element {
                 FriendsRow {}
                 div { class: "home-body",
                     crate::photos::OnThisDayCard {}
-                    PostsPlaceholder {}
+                    crate::posts::PostsFeed {}
                 }
             }
         }
@@ -162,7 +162,7 @@ pub fn DesktopHome() -> Element {
                     FriendsRow {}
                 }
                 crate::photos::OnThisDayCard {}
-                PostsPlaceholder {}
+                crate::posts::PostsFeed {}
                 section { class: "home-welcome",
                     div { class: "home-welcome-head",
                         div { class: "home-welcome-logo", Icon { name: "chat" } }
@@ -191,38 +191,6 @@ pub fn DesktopHome() -> Element {
                         span { kbd { "Ctrl" } "+" kbd { "V" } " coller une image" }
                     }
                 }
-            }
-        }
-    }
-}
-
-/// Placeholder for future friend posts (no API calls).
-#[component]
-fn PostsPlaceholder() -> Element {
-    rsx! {
-        section { class: "posts-card",
-            div { class: "posts-art", aria_hidden: "true",
-                svg { view_box: "0 0 180 112",
-                    // Back card
-                    rect { x: "18", y: "18", width: "92", height: "72", rx: "12", class: "posts-art-back" }
-                    // Front photo post card
-                    rect { x: "48", y: "10", width: "114", height: "90", rx: "14", class: "posts-art-front" }
-                    // Author header inside card
-                    circle { cx: "66", cy: "26", r: "7", class: "posts-art-accent" }
-                    line { x1: "79", y1: "23", x2: "114", y2: "23", class: "posts-art-line" }
-                    line { x1: "79", y1: "29", x2: "100", y2: "29", class: "posts-art-line-soft" }
-                    // Photo frame
-                    rect { x: "58", y: "39", width: "94", height: "42", rx: "8", class: "posts-art-frame" }
-                    circle { cx: "76", cy: "53", r: "5", class: "posts-art-accent" }
-                    path { d: "M64 75l19-16 14 12 15-18 34 22", class: "posts-art-hill" }
-                    // Footer lines
-                    line { x1: "60", y1: "90", x2: "96", y2: "90", class: "posts-art-line-soft" }
-                    circle { cx: "145", cy: "90", r: "4", class: "posts-art-accent" }
-                }
-            }
-            div { class: "posts-text",
-                h3 { "Publications" }
-                p { "Bientôt ici : les photos et les nouvelles de vos amis." }
             }
         }
     }

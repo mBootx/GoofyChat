@@ -174,6 +174,8 @@ fn ConversationRow(conversation: Conversation, active: bool) -> Element {
     let track = activity::peer_track(ctx, &c, me);
     let online = other.as_ref().is_some_and(|u| ctx.is_online(u.id));
     let status = if c.locked { None } else { chat::row_status(&c, me) };
+    // 0.8.1: a group call going on in this conversation.
+    let in_call = c.is_group && ctx.group_calls.read().contains_key(&id);
     let mut class = String::from("row");
     if active {
         class.push_str(" active");
@@ -211,6 +213,9 @@ fn ConversationRow(conversation: Conversation, active: bool) -> Element {
                 }
                 if c.unread > 0 {
                     span { class: "badge", "{c.unread}" }
+                }
+                if in_call {
+                    span { class: "row-call", title: "Appel en cours", Icon { name: "phone" } }
                 }
             }
         }

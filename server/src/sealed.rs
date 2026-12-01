@@ -376,6 +376,7 @@ pub async fn cleanup(state: &AppState) -> Result<()> {
         ("note", "notes", "user_id"),
         ("story", "stories", "id"),
         ("guestbook", "profile_guestbook", "id"),
+        ("post", "posts", "id"),
     ] {
         sqlx::query(&format!(
             "DELETE FROM blob_refs WHERE kind = ?

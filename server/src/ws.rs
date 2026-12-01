@@ -79,6 +79,14 @@ async fn run(state: AppState, mut socket: WebSocket) {
     for event in ringing {
         let _ = tx.try_send(event);
     }
+    // 0.8.1: the group calls under way in the user's conversations ("Rejoindre").
+    let ongoing: Vec<(i64, proto::GroupCallInfo)> =
+        state.group_calls.lock().unwrap().iter().map(|(&conv, c)| (conv, c.info())).collect();
+    for (conversation_id, call) in ongoing {
+        if member_ids(&state, conversation_id).await.is_ok_and(|m| m.contains(&user.id)) {
+            let _ = tx.try_send(ServerEvent::GroupCall { conversation_id, call: Some(call) });
+        }
+    }
     // The map now holds the only sender: removing it there closes this socket.
     drop(tx);
 
@@ -263,6 +271,34 @@ fn group_signal(call_id: String, conversation_id: i64, action: CallAction, video
     CallSignal { call_id, conversation_id, action, video, payload, to: None, group: true }
 }
 
+/// 0.8.1: tells every member of the group who is in its call now (none: it ended).
+async fn announce_group_call(state: &AppState, conversation_id: i64) {
+    let call = state.group_calls.lock().unwrap().get(&conversation_id).map(|c| c.info());
+    if let Ok(members) = member_ids(state, conversation_id).await {
+        state.send(&members, &ServerEvent::GroupCall { conversation_id, call });
+    }
+}
+
+/// 0.8.1: someone in the call rings one member again (who refused or missed it).
+async fn ring_again(state: &AppState, from: &User, members: &[i64], conv: i64, target: i64) {
+    let ongoing = {
+        let calls = state.group_calls.lock().unwrap();
+        calls
+            .get(&conv)
+            .filter(|c| c.participants.contains(&from.id) && !c.participants.contains(&target))
+            .map(|c| (c.call_id.clone(), c.video))
+    };
+    let Some((call_id, video)) = ongoing else { return };
+    if !members.contains(&target)
+        || !matches!(is_blocked(state, from.id, target).await, Ok(false))
+        || !state.allow(from.id.to_string(), "ring-again", 10, Duration::from_secs(60))
+    {
+        return;
+    }
+    let ring = group_signal(call_id, conv, CallAction::Invite, video, serde_json::json!({ "again": true }));
+    state.send(&[target], &ServerEvent::Call { from: from.clone(), signal: ring });
+}
+
 /// Group calls are a mesh. Invite rings every member and opens the call; Accept joins it,
 /// and the participants already in it then send an offer to the newcomer (so two offers
 /// never cross); Offer, Answer and ICE go to the one participant in `to`; Hangup leaves,
@@ -272,6 +308,9 @@ async fn relay_group(state: &AppState, from: &User, members: &[i64], mut signal:
     let conv = signal.conversation_id;
     let event = |s: CallSignal| ServerEvent::Call { from: from.clone(), signal: s };
     match signal.action {
+        CallAction::Invite if signal.to.is_some() => {
+            ring_again(state, from, members, conv, signal.to.unwrap_or_default()).await;
+        }
         CallAction::Invite => {
             let ongoing = {
                 let mut calls = state.group_calls.lock().unwrap();
@@ -279,7 +318,12 @@ async fn relay_group(state: &AppState, from: &User, members: &[i64], mut signal:
                     Some(c) if c.participants.contains(&from.id) => return,
                     Some(c) => Some((c.call_id.clone(), c.video)),
                     None => {
-                        let call = GroupCall { call_id: signal.call_id.clone(), video: signal.video, participants: vec![from.id] };
+                        let call = GroupCall {
+                            call_id: signal.call_id.clone(),
+                            video: signal.video,
+                            participants: vec![from.id],
+                            since: crate::auth::now_ms(),
+                        };
                         calls.insert(conv, call);
                         None
                     }
@@ -294,6 +338,7 @@ async fn relay_group(state: &AppState, from: &User, members: &[i64], mut signal:
                 None => {
                     let to = reachable(state, from.id, members).await;
                     state.send(&to, &event(signal));
+                    announce_group_call(state, conv).await;
                 }
             }
         }
@@ -317,6 +362,7 @@ async fn relay_group(state: &AppState, from: &User, members: &[i64], mut signal:
                     state.send(&to, &event(signal.clone()));
                     // The user's other devices stop ringing.
                     state.send(&[from.id], &event(signal));
+                    announce_group_call(state, conv).await;
                 }
                 Err(reason) => {
                     let action = if reason == "full" { CallAction::Reject } else { CallAction::Hangup };
@@ -343,6 +389,7 @@ async fn relay_group(state: &AppState, from: &User, members: &[i64], mut signal:
             };
             let to = if rest.is_empty() { reachable(state, from.id, members).await } else { rest };
             state.send(&to, &event(signal));
+            announce_group_call(state, conv).await;
         }
         CallAction::Offer | CallAction::Answer | CallAction::Ice | CallAction::Screen => {}
     }
@@ -367,5 +414,6 @@ pub(crate) async fn leave_group_calls(state: &AppState, user: &User) {
         let to = if rest.is_empty() { member_ids(state, conv).await.unwrap_or_default() } else { rest };
         let signal = group_signal(call_id, conv, CallAction::Hangup, false, serde_json::json!({ "reason": "offline" }));
         state.send(&to, &ServerEvent::Call { from: user.clone(), signal });
+        announce_group_call(state, conv).await;
     }
 }

@@ -67,6 +67,9 @@ extern "C" {
     pub fn stop_screen_share();
     #[wasm_bindgen(js_name = toggleFullscreen)]
     pub fn toggle_fullscreen(element_id: &str);
+    /// Group call: rings a member who is not in it (0.8.1).
+    #[wasm_bindgen(js_name = ringMember)]
+    pub fn ring_member(user_id: f64);
     #[wasm_bindgen(js_name = syncCallMedia)]
     pub fn sync_call_media();
     #[wasm_bindgen(js_name = deliverCallSignal)]

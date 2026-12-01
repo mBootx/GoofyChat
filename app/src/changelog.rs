@@ -3,7 +3,7 @@
 use crate::{local_store, ui::Icon};
 use dioxus::prelude::*;
 
-pub const APP_VERSION: &str = "0.8.0";
+pub const APP_VERSION: &str = "0.8.1";
 const SEEN_KEY: &str = "goofychat.changelog_seen";
 
 pub struct Release {
@@ -15,6 +15,17 @@ pub struct Release {
 
 pub const CHANGELOG: &[Release] = &[
     Release {
+        version: "0.8.1",
+        date: "2026-12-01",
+        title: "Publications & appels de groupe",
+        items: &[
+            ("Publications", "Partagez jusqu'à 10 photos ou vidéos avec une légende sur l'Accueil. Seuls vos amis les voient, et elles sont chiffrées de bout en bout."),
+            ("J'aime et commentaires", "Aimez une publication (ou touchez deux fois la photo) et commentez-la. Les commentaires sont chiffrés eux aussi. Vos publications apparaissent sur votre profil."),
+            ("Rejoindre un appel en cours", "Un bandeau « Appel en cours » apparaît dans le groupe tant que l'appel dure : un appui sur « Rejoindre » et vous y êtes, même après avoir manqué la sonnerie."),
+            ("Faire sonner à nouveau", "Pendant un appel de groupe, faites sonner un membre qui a refusé ou manqué l'appel."),
+            ("Partage d'écran en groupe", "Partagez votre écran dans un appel de groupe (ordinateur). Si plusieurs personnes partagent, choisissez l'écran à afficher en grand."),
+        ],
+    },    Release {
         version: "0.8.0",
         date: "2026-12-01",
         title: "Vos avis & mises à jour instantanées",

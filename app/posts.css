@@ -1,0 +1,145 @@
+/* 0.8.1 posts (app/src/posts.rs): feed on Accueil, cards, composer, comments, profile grid. */
+
+.posts-feed { display: flex; flex-direction: column; gap: 14px; }
+.posts-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 0 2px; }
+.posts-head h3 { font-size: 17px; font-weight: 700; }
+.primary.small { padding: 8px 14px; border-radius: 12px; display: inline-flex; align-items: center; gap: 6px; font-size: 14px; }
+.primary.small svg { width: 15px; height: 15px; }
+
+.post-prompt { display: flex; align-items: center; gap: 12px; width: 100%; padding: 12px 14px; text-align: left;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 18px; color: var(--muted); font-size: 14px;
+  transition: border-color var(--dur-fast) var(--ease-out); }
+.post-prompt:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+.post-prompt span { flex: 1; min-width: 0; }
+.post-prompt > svg { width: 20px; height: 20px; color: var(--accent); flex: none; }
+
+.posts-empty { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 28px 22px; text-align: center;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 20px; color: var(--muted); font-size: 14px; line-height: 1.45; }
+.posts-empty svg { width: 34px; height: 34px; color: color-mix(in srgb, var(--accent) 60%, var(--muted)); }
+.posts-loading, .posts-more { align-self: center; }
+
+/* ---- card ---- */
+.post-card { background: var(--surface); border: 1px solid var(--line); border-radius: 20px; overflow: hidden;
+  display: flex; flex-direction: column; }
+.post-card.detail { border-radius: 0; border-left: 0; border-right: 0; }
+.post-author { display: flex; align-items: center; gap: 8px; padding: 10px 10px 10px 12px; }
+.post-who { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; text-align: left; }
+.post-who-text { display: flex; flex-direction: column; min-width: 0; }
+.post-who-text .name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.post-who-text .hint { font-size: 12px; }
+.post-menu-wrap { position: relative; }
+.post-menu { position: absolute; right: 0; top: 100%; z-index: 5; min-width: 220px; padding: 6px; border-radius: 14px;
+  background: var(--modal-bg, var(--surface)); border: 1px solid var(--line); box-shadow: 0 10px 30px #0003; }
+.post-menu button { display: flex; align-items: center; gap: 8px; width: 100%; padding: 10px 12px; border-radius: 10px; text-align: left; font-size: 14px; }
+.post-menu button:hover { background: var(--surface-2); }
+.post-menu button svg { width: 16px; height: 16px; }
+.post-menu .danger { color: var(--danger); }
+
+.post-locked { display: flex; align-items: center; gap: 10px; margin: 0 12px 8px; padding: 14px; border-radius: 14px;
+  background: var(--surface-2); color: var(--muted); font-size: 13px; }
+.post-locked svg { width: 18px; height: 18px; flex: none; }
+
+.post-media { position: relative; width: 100%; background: #000; overflow: hidden; touch-action: pan-y; user-select: none; }
+.post-photo, .post-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
+.post-photo { pointer-events: none; }
+.post-media-loading { position: absolute; inset: 0; display: grid; place-items: center; color: #fff; }
+.post-media-loading img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; filter: blur(6px) brightness(.8); }
+.post-media-loading .spinner { position: relative; width: 28px; height: 28px; border-width: 3px; }
+.post-count { position: absolute; top: 10px; right: 10px; padding: 3px 9px; border-radius: 999px; background: #0009; color: #fff;
+  font-size: 12px; font-weight: 600; }
+.post-nav { position: absolute; top: 50%; transform: translateY(-50%); width: 32px; height: 32px; border-radius: 50%;
+  display: grid; place-items: center; background: #fffd; color: #111; box-shadow: 0 2px 8px #0004; opacity: .9; }
+.post-nav svg { width: 16px; height: 16px; }
+.post-nav.prev { left: 8px; }
+.post-nav.next { right: 8px; }
+@media (hover: none) { .post-nav { display: none; } }
+.post-heart-burst { position: absolute; left: 50%; top: 50%; width: 96px; height: 96px; margin: -48px 0 0 -48px; color: #fff;
+  pointer-events: none; animation: post-heart .8s var(--ease-out) forwards; filter: drop-shadow(0 4px 14px #0007); }
+.post-heart-burst svg { width: 100%; height: 100%; fill: currentColor; }
+@keyframes post-heart {
+  0% { transform: scale(.3); opacity: 0; }
+  25% { transform: scale(1.1); opacity: 1; }
+  45% { transform: scale(.95); opacity: 1; }
+  100% { transform: scale(1); opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) { .post-heart-burst { animation-duration: .01s; } }
+.post-dots { display: flex; justify-content: center; gap: 5px; padding-top: 8px; }
+.post-dots .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--line); transition: background var(--dur-fast); }
+.post-dots .dot.on { background: var(--accent); }
+
+.post-actions { display: flex; align-items: center; gap: 2px; padding: 4px 6px 0; }
+.post-actions .icon svg { width: 24px; height: 24px; }
+.post-like.on { color: var(--danger); }
+.post-like.on svg { fill: currentColor; }
+.post-like:active svg { transform: scale(.85); }
+.post-likes { font-weight: 600; color: var(--text); font-size: 14px; }
+.post-likers { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 12px 8px; }
+.post-liker { display: flex; align-items: center; gap: 6px; padding: 4px 10px 4px 4px; border-radius: 999px;
+  background: var(--surface-2); font-size: 13px; }
+.post-caption { padding: 2px 14px 6px; font-size: 14px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.post-caption.big { font-size: 17px; padding-top: 6px; }
+.post-caption-name { font-weight: 700; }
+.post-caption .link { padding: 0; color: var(--muted); }
+.post-comments-link { align-self: flex-start; color: var(--muted); font-size: 14px; padding: 2px 14px 12px; }
+.post-card:not(.detail) > :last-child:not(.post-comments-link) { margin-bottom: 8px; }
+
+/* ---- overlays (detail, composer) ---- */
+.overlay:has(> .post-detail), .overlay:has(> .post-composer) { background: var(--bg); color: var(--text); }
+.post-detail, .post-composer { height: 100%; display: flex; flex-direction: column; max-width: 680px; margin: 0 auto;
+  background: var(--bg); }
+.wide .post-detail, .wide .post-composer { border-left: 1px solid var(--line); border-right: 1px solid var(--line); }
+.post-detail-scroll { flex: 1; min-height: 0; overflow-y: auto; }
+.post-thread { padding: 4px 12px 16px; }
+.post-comment { display: flex; align-items: flex-start; gap: 10px; padding: 8px 0; }
+.post-comment-avatar { flex: none; }
+.post-comment-body { flex: 1; min-width: 0; }
+.post-comment-head { display: flex; align-items: baseline; gap: 8px; }
+.post-comment-head .name { font-weight: 600; font-size: 14px; }
+.post-comment-head .hint { font-size: 12px; }
+.post-comment-body p { font-size: 14px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; }
+.post-comment-body p.hint svg { width: 13px; height: 13px; vertical-align: -2px; }
+.post-comment-delete { opacity: .55; }
+.post-comment-delete svg { width: 16px; height: 16px; }
+.post-comment-delete:hover { opacity: 1; color: var(--danger); }
+.post-comment .link.danger { color: var(--danger); font-size: 13px; }
+.post-comment-form { display: flex; align-items: center; gap: 8px; padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--line); background: var(--header-bg, var(--surface)); }
+.post-comment-form input { flex: 1; min-width: 0; padding: 11px 14px; border-radius: 999px; background: var(--input-bg, var(--surface-2));
+  border: 1px solid var(--line); }
+.post-comment-form input:focus { border-color: var(--accent); }
+.post-comment-form .send { color: var(--accent); }
+.post-comment-form .send:disabled { opacity: .4; }
+
+.post-composer header .primary { padding: 9px 16px; border-radius: 12px; font-size: 14px; }
+.post-composer header .primary:disabled { opacity: .5; }
+.post-composer-body { flex: 1; min-height: 0; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+.post-progress { flex: none; }
+.post-picks { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.post-pick { position: relative; aspect-ratio: 1; border-radius: 12px; overflow: hidden; background: var(--line); }
+.post-pick img, .post-pick video { width: 100%; height: 100%; object-fit: cover; display: block; }
+.post-pick.add { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface)); border: 1.5px dashed color-mix(in srgb, var(--accent) 45%, var(--line));
+  font-size: 13px; font-weight: 600; }
+.post-pick.add svg { width: 26px; height: 26px; }
+.post-pick-remove { position: absolute; top: 5px; right: 5px; width: 26px; height: 26px; border-radius: 50%; display: grid;
+  place-items: center; background: #000a; color: #fff; }
+.post-pick-remove svg { width: 13px; height: 13px; }
+.post-caption-input { width: 100%; padding: 12px 14px; border-radius: 14px; background: var(--input-bg, var(--surface));
+  border: 1px solid var(--line); resize: vertical; min-height: 110px; font: inherit; color: inherit; line-height: 1.45; }
+.post-caption-input:focus { border-color: var(--accent); outline: none; }
+.post-counter { align-self: flex-end; font-size: 12px; margin-top: -6px; }
+.post-counter.over { color: var(--danger); }
+.post-composer-body > p.hint { font-size: 13px; }
+.post-composer-body > p.hint svg { width: 13px; height: 13px; vertical-align: -2px; }
+
+/* ---- profile grid ---- */
+.profile-posts .photo-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+.profile-posts > .link { display: block; margin: 6px auto 0; }
+.post-tile { display: grid; place-items: center; }
+.post-tile-text { padding: 8px; font-size: 12px; line-height: 1.3; color: var(--text); text-align: center; overflow: hidden;
+  display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; }
+.post-tile-text svg { width: 20px; height: 20px; color: var(--muted); }
+.post-tile .spinner { color: var(--muted); }
+.post-tile-many { position: absolute; top: 6px; right: 6px; color: #fff; filter: drop-shadow(0 1px 2px #0009); }
+.post-tile-many svg { width: 15px; height: 15px; }
+.my-profile .profile-posts { padding: 0 12px 16px; }
